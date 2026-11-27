@@ -1,5 +1,5 @@
 import asyncio
-import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -7,18 +7,39 @@ from urllib.parse import urlparse
 
 from camoufox.async_api import AsyncCamoufox
 
+
+ENABLE_RECAPTCHA_V3 = True
+ENABLE_CF_TURNSTILE = True
+
 TARGET_URL = "https://pureprescriptions.com/"
+PROXY = None
+HEADLESS = True
+TIMEOUT = 60000
+POLL_INTERVAL = 1.0
+
+RECAPTCHA_RELOAD_PATTERNS = (
+    "recaptcha/api2/reload",
+    "recaptcha/enterprise/reload",
+)
+
+
+cookies: dict = {}
+cf_turnstile_token: Optional[str] = None
+recaptcha_v3_token: Optional[str] = None
+
 
 @dataclass
 class GateResult:
     cleared: bool
     cookie: Optional[str] = None
     token: Optional[str] = None
+    recaptcha_v3_token: Optional[str] = None
     cookies: list = field(default_factory=list)
     challenge_type: str = "unknown"
     error: Optional[str] = None
     page_url: Optional[str] = None
     page_title: Optional[str] = None
+
 
 class CloudflareGate:
     TURNSTILE_IFRAME = "iframe[src*='challenges.cloudflare.com']"
@@ -36,8 +57,8 @@ class CloudflareGate:
         target_url: str,
         proxy: Optional[str] = None,
         headless: bool = True,
-        timeout: int = 60000,
-        poll_interval: float = 1.0,
+        timeout: int = TIMEOUT,
+        poll_interval: float = POLL_INTERVAL,
     ):
         parsed = urlparse(target_url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -153,34 +174,57 @@ class CloudflareGate:
         error_msg = None
         page_url = None
         page_title = None
+        recaptcha_holder = {"token": None}
+        on_response = None
 
         try:
             async with self._launch() as browser:
                 page = await browser.new_page()
+
+                if ENABLE_RECAPTCHA_V3:
+                    async def on_response(response):
+                        try:
+                            if any(p in response.url for p in RECAPTCHA_RELOAD_PATTERNS):
+                                raw = await response.body()
+                                text = raw.decode("utf-8", errors="ignore")
+                                m = re.search(r'rresp","(.+?)"', text)
+                                if m:
+                                    recaptcha_holder["token"] = m.group(1)
+                        except Exception:
+                            pass
+                    page.on("response", on_response)
+
                 try:
                     await page.goto(self.url, timeout=self.timeout)
                     await asyncio.sleep(2)
 
-                    kind, detect_err = await self._detect_challenge(page)
+                    if ENABLE_CF_TURNSTILE:
+                        kind, detect_err = await self._detect_challenge(page)
 
-                    if kind == "error":
-                        error_msg = f"Detection failed: {detect_err}"
-                    elif kind == "turnstile":
-                        token, final_cookies, wait_err = await self._wait_turnstile_token(page)
-                        if token:
-                            cleared = True
-                            if wait_err:
+                        if kind == "error":
+                            error_msg = f"Detection failed: {detect_err}"
+                        elif kind == "turnstile":
+                            token, final_cookies, wait_err = await self._wait_turnstile_token(page)
+                            if token:
+                                cleared = True
+                                if wait_err:
+                                    error_msg = wait_err
+                            else:
+                                error_msg = wait_err
+                        elif kind == "challenge":
+                            cookie, final_cookies, wait_err = await self._wait_clearance(page)
+                            if cookie:
+                                cleared = True
+                                if wait_err:
+                                    error_msg = wait_err
+                            else:
                                 error_msg = wait_err
                         else:
-                            error_msg = wait_err
-                    elif kind == "challenge":
-                        cookie, final_cookies, wait_err = await self._wait_clearance(page)
-                        if cookie:
-                            cleared = True
-                            if wait_err:
-                                error_msg = wait_err
-                        else:
-                            error_msg = wait_err
+                            try:
+                                final_cookies = await page.context.cookies()
+                                cleared = True
+                            except Exception as e:
+                                error_msg = f"Failed to read cookies: {e}"
                     else:
                         try:
                             final_cookies = await page.context.cookies()
@@ -188,9 +232,23 @@ class CloudflareGate:
                         except Exception as e:
                             error_msg = f"Failed to read cookies: {e}"
 
+                    if ENABLE_RECAPTCHA_V3 and not recaptcha_holder["token"]:
+                        loop = asyncio.get_running_loop()
+                        short_deadline = loop.time() + min(5.0, self.timeout / 1000)
+                        while loop.time() < short_deadline:
+                            if recaptcha_holder["token"]:
+                                break
+                            await asyncio.sleep(self.poll_interval)
+
                 except Exception as exc:
                     error_msg = str(exc) if not error_msg else f"{error_msg}; {exc}"
                 finally:
+                    if on_response is not None:
+                        try:
+                            page.remove_listener("response", on_response)
+                        except Exception:
+                            pass
+
                     if not page.is_closed():
                         try:
                             latest = await page.context.cookies()
@@ -212,56 +270,53 @@ class CloudflareGate:
             if not error_msg:
                 error_msg = str(exc)
 
+        recaptcha_token = recaptcha_holder["token"] if ENABLE_RECAPTCHA_V3 else None
+        turnstile_token = token if ENABLE_CF_TURNSTILE else None
+
         return GateResult(
             cleared=cleared,
             cookie=cookie,
-            token=token,
+            token=turnstile_token,
+            recaptcha_v3_token=recaptcha_token,
             cookies=final_cookies,
             challenge_type=kind,
             error=error_msg,
             page_url=page_url,
-            page_title=page_title
+            page_title=page_title,
         )
 
-async def main(
-    proxy: Optional[str] = None,
-    headless: bool = True,
+
+async def run_once(
+    url: str = TARGET_URL,
+    proxy: Optional[str] = PROXY,
+    headless: bool = HEADLESS,
 ) -> GateResult:
-    gate = CloudflareGate(
-        target_url=TARGET_URL,
-        proxy=proxy,
-        headless=headless,
-    )
+    global cookies, cf_turnstile_token, recaptcha_v3_token
+
+    gate = CloudflareGate(target_url=url, proxy=proxy, headless=headless)
     result = await gate.solve()
+
+    cookies = {c["name"]: c["value"] for c in result.cookies if c.get("name")}
+    cf_turnstile_token = result.token
+    recaptcha_v3_token = result.recaptcha_v3_token
+
     return result
 
+
 if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--proxy", default=os.environ.get("CF_PROXY"))
-    parser.add_argument("--headed", action="store_true")
-    args = parser.parse_args()
-
-    # ✅ تم إرجاع البروكسي هنا في هذه النسخة
-    MY_PROXY = None
-    # ⏱️ بداية العداد
     start_time = time.time()
+    result = asyncio.run(run_once())
+    elapsed_time = time.time() - start_time
 
-    result = asyncio.run(main(proxy=MY_PROXY, headless=not args.headed))
-
-    # ⏱️ نهاية العداد وحساب الفارق
-    end_time = time.time()
-    elapsed_time = end_time - start_time
-
-    print("\n" + "="*40)
-    print("📊 [FINAL DIAGNOSTIC SUMMARY]")
-    print("="*40)
+    print("=" * 40)
+    print("SUMMARY")
+    print("=" * 40)
     print("Page URL:", result.page_url)
     print("Page title:", result.page_title)
     print("Cleared:", result.cleared)
     print("Challenge type:", result.challenge_type)
-    print("Token present:", bool(result.token))
+    print("Turnstile token:", bool(cf_turnstile_token))
+    print("reCAPTCHA v3 token:", bool(recaptcha_v3_token))
     print(
         "cf_clearance present:",
         any(
@@ -269,24 +324,24 @@ if __name__ == "__main__":
             for c in result.cookies
         ),
     )
-    print("Cookie count:", len(result.cookies))
+    print("Cookie count:", len(cookies))
     print("Error:", result.error)
-    print(f"⏱️ Execution Time: {elapsed_time:.2f} seconds")
-    
-    print("\n" + "="*40)
-    print("🔑 [RAW DATA - TOKEN & COOKIES]")
-    print("="*40)
-    
-    print("Token:")
-    print(result.token if result.token else "None (No token found)")
-    
-    print("\nCookies (Name & Value):")
-    if result.cookies:
-        for c in result.cookies:
-            print(f"- {c.get('name')}: {c.get('value')}")
+    print(f"Execution Time: {elapsed_time:.2f} seconds")
+
+    print()
+    print("=" * 40)
+    print("RESULTS (module variables)")
+    print("=" * 40)
+    print("cookies:")
+    if cookies:
+        for k, v in cookies.items():
+            print(f"  - {k}: {v}")
     else:
-        print("None (No cookies found)")
-        
-    print("\ncf_clearance:")
-    print(result.cookie if result.cookie else "None")
-    print("="*40 + "\n")
+        print("  {}")
+    print()
+    print("cf_turnstile_token:")
+    print(f"  {cf_turnstile_token if cf_turnstile_token else 'None'}")
+    print()
+    print("recaptcha_v3_token:")
+    print(f"  {recaptcha_v3_token if recaptcha_v3_token else 'None'}")
+    print("=" * 40)
