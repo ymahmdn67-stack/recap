@@ -231,7 +231,6 @@ class CloudflareGate:
                 try:
                     await page.goto(self.url, timeout=self.timeout)
                     
-                    # Extract actual User-Agent from the browser
                     try:
                         browser_ua = await page.evaluate("navigator.userAgent")
                     except Exception:
@@ -597,16 +596,16 @@ response = _tracked(
 )
 
 
+# --- تعديل رؤوس الطلب الثالث لتعمل كتصفح طبيعي بدلاً من Prefetch ---
 headers = {
     'authority': 'pureprescriptions.com',
     'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
     'accept-language': 'ar-IQ,ar;q=0.9,en-US;q=0.8,en;q=0.7',
-    'purpose': 'prefetch',
-    'referer': 'https://pureprescriptions.com/checkout/',
-    'sec-fetch-dest': 'empty',
-    'sec-fetch-mode': 'no-cors',
-    'sec-fetch-site': 'none',
-    'sec-purpose': 'prefetch',
+    'referer': 'https://pureprescriptions.com/product-category/womens-health/',
+    'sec-fetch-dest': 'document',
+    'sec-fetch-mode': 'navigate',
+    'sec-fetch-site': 'same-origin',
+    'sec-fetch-user': '?1',
     'upgrade-insecure-requests': '1',
 }
 if browser_user_agent:
