@@ -20,8 +20,8 @@ from curl_cffi import requests as curl_requests, CurlMime
 from faker import Faker
 from camoufox.async_api import AsyncCamoufox
 
-# Session — single instance for the whole run
-r = curl_requests.Session()
+# Session — use Firefox impersonation to match Camoufox
+r = curl_requests.Session(impersonate="firefox133")
 
 # Faker
 fake = Faker("en_US")
@@ -35,7 +35,6 @@ s = fake.street_address()
 c = fake.city()
 p = fake.postcode()
 ph = fake.phone_number()
-u = user_agent.generate_user_agent()
 sess = str(uuid.uuid4())
 
 
@@ -57,6 +56,7 @@ RECAPTCHA_RELOAD_PATTERNS = (
 cookies: dict = {}
 cf_turnstile_token: Optional[str] = None
 recaptcha_v3_token: Optional[str] = None
+browser_user_agent: Optional[str] = None
 result: Optional["GateResult"] = None
 
 
@@ -66,6 +66,7 @@ class GateResult:
     cookie: Optional[str] = None
     token: Optional[str] = None
     recaptcha_v3_token: Optional[str] = None
+    user_agent: Optional[str] = None
     cookies: list = field(default_factory=list)
     challenge_type: str = "unknown"
     error: Optional[str] = None
@@ -206,6 +207,7 @@ class CloudflareGate:
         error_msg = None
         page_url = None
         page_title = None
+        browser_ua = None
         recaptcha_holder = {"token": None}
         on_response = None
 
@@ -228,6 +230,13 @@ class CloudflareGate:
 
                 try:
                     await page.goto(self.url, timeout=self.timeout)
+                    
+                    # Extract actual User-Agent from the browser
+                    try:
+                        browser_ua = await page.evaluate("navigator.userAgent")
+                    except Exception:
+                        pass
+                        
                     await asyncio.sleep(2)
 
                     if ENABLE_CF_TURNSTILE:
@@ -310,6 +319,7 @@ class CloudflareGate:
             cookie=cookie,
             token=turnstile_token,
             recaptcha_v3_token=recaptcha_token,
+            user_agent=browser_ua,
             cookies=final_cookies,
             challenge_type=kind,
             error=error_msg,
@@ -323,7 +333,7 @@ async def run_once(
     proxy: Optional[str] = PROXY,
     headless: bool = HEADLESS,
 ) -> GateResult:
-    global cookies, cf_turnstile_token, recaptcha_v3_token
+    global cookies, cf_turnstile_token, recaptcha_v3_token, browser_user_agent
 
     gate = CloudflareGate(target_url=url, proxy=proxy, headless=headless)
     res = await gate.solve()
@@ -331,6 +341,7 @@ async def run_once(
     cookies = {ck["name"]: ck["value"] for ck in res.cookies if ck.get("name")}
     cf_turnstile_token = res.token
     recaptcha_v3_token = res.recaptcha_v3_token
+    browser_user_agent = res.user_agent
 
     return res
 
@@ -539,22 +550,14 @@ headers = {
     'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
     'accept-language': 'ar-IQ,ar;q=0.9,en-US;q=0.8,en;q=0.7',
     'referer': 'https://pureprescriptions.com/',
-    'sec-ch-ua': '"Chromium";v="139", "Not;A=Brand";v="99"',
-    'sec-ch-ua-arch': '""',
-    'sec-ch-ua-bitness': '""',
-    'sec-ch-ua-full-version': '"139.0.7339.0"',
-    'sec-ch-ua-full-version-list': '"Chromium";v="139.0.7339.0", "Not;A=Brand";v="99.0.0.0"',
-    'sec-ch-ua-mobile': '?1',
-    'sec-ch-ua-model': '"MTN-NX1"',
-    'sec-ch-ua-platform': '"Android"',
-    'sec-ch-ua-platform-version': '"16.0.0"',
     'sec-fetch-dest': 'document',
     'sec-fetch-mode': 'navigate',
     'sec-fetch-site': 'same-origin',
     'sec-fetch-user': '?1',
     'upgrade-insecure-requests': '1',
-    'user-agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Mobile Safari/537.36',
 }
+if browser_user_agent:
+    headers['user-agent'] = browser_user_agent
 
 response = _tracked(
     r, "GET",
@@ -570,21 +573,13 @@ headers = {
     'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
     'origin': 'https://pureprescriptions.com',
     'referer': 'https://pureprescriptions.com/product-category/womens-health/',
-    'sec-ch-ua': '"Chromium";v="139", "Not;A=Brand";v="99"',
-    'sec-ch-ua-arch': '""',
-    'sec-ch-ua-bitness': '""',
-    'sec-ch-ua-full-version': '"139.0.7339.0"',
-    'sec-ch-ua-full-version-list': '"Chromium";v="139.0.7339.0", "Not;A=Brand";v="99.0.0.0"',
-    'sec-ch-ua-mobile': '?1',
-    'sec-ch-ua-model': '"MTN-NX1"',
-    'sec-ch-ua-platform': '"Android"',
-    'sec-ch-ua-platform-version': '"16.0.0"',
     'sec-fetch-dest': 'empty',
     'sec-fetch-mode': 'cors',
     'sec-fetch-site': 'same-origin',
-    'user-agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Mobile Safari/537.36',
     'x-requested-with': 'XMLHttpRequest',
 }
+if browser_user_agent:
+    headers['user-agent'] = browser_user_agent
 
 params = {
     'wc-ajax': 'add_to_cart',
@@ -613,8 +608,9 @@ headers = {
     'sec-fetch-site': 'none',
     'sec-purpose': 'prefetch',
     'upgrade-insecure-requests': '1',
-    'user-agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Mobile Safari/537.36',
 }
+if browser_user_agent:
+    headers['user-agent'] = browser_user_agent
 
 response = _tracked(
     r, "GET",
@@ -657,9 +653,6 @@ headers = {
     'content-type': 'application/json',
     'origin': 'https://assets.braintreegateway.com',
     'referer': 'https://assets.braintreegateway.com/',
-    'sec-ch-ua': '"Chromium";v="139", "Not;A=Brand";v="99"',
-    'sec-ch-ua-mobile': '?1',
-    'sec-ch-ua-platform': '"Android"',
     'sec-fetch-dest': 'empty',
     'sec-fetch-mode': 'cors',
     'sec-fetch-site': 'cross-site',
@@ -712,21 +705,13 @@ headers = {
     'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
     'origin': 'https://pureprescriptions.com',
     'referer': 'https://pureprescriptions.com/checkout/',
-    'sec-ch-ua': '"Chromium";v="139", "Not;A=Brand";v="99"',
-    'sec-ch-ua-arch': '""',
-    'sec-ch-ua-bitness': '""',
-    'sec-ch-ua-full-version': '"139.0.7339.0"',
-    'sec-ch-ua-full-version-list': '"Chromium";v="139.0.7339.0", "Not;A=Brand";v="99.0.0.0"',
-    'sec-ch-ua-mobile': '?1',
-    'sec-ch-ua-model': '"MTN-NX1"',
-    'sec-ch-ua-platform': '"Android"',
-    'sec-ch-ua-platform-version': '"16.0.0"',
     'sec-fetch-dest': 'empty',
     'sec-fetch-mode': 'cors',
     'sec-fetch-site': 'same-origin',
-    'user-agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Mobile Safari/537.36',
     'x-requested-with': 'XMLHttpRequest',
 }
+if browser_user_agent:
+    headers['user-agent'] = browser_user_agent
 
 params = {
     'wc-ajax': 'checkout',
@@ -748,7 +733,7 @@ data = [
     ('wc_order_attribution_session_start_time', datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
     ('wc_order_attribution_session_pages', '4'),
     ('wc_order_attribution_session_count', '1'),
-    ('wc_order_attribution_user_agent', 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Mobile Safari/537.36'),
+    ('wc_order_attribution_user_agent', browser_user_agent or 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'),
     ('checkout_qty_941247095a326f806ffd24f912e6e382', '1'),
     ('autoship_frequency|941247095a326f806ffd24f912e6e382', '15'),
     ('account_password', 'Williams#123CR7o'),
@@ -804,25 +789,17 @@ headers = {
     'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
     'accept-language': 'ar-IQ,ar;q=0.9,en-US;q=0.8,en;q=0.7',
     'referer': 'https://pureprescriptions.com/my-account/payment-methods/',
-    'sec-ch-ua': '"Chromium";v="139", "Not;A=Brand";v="99"',
-    'sec-ch-ua-arch': '""',
-    'sec-ch-ua-bitness': '""',
-    'sec-ch-ua-full-version': '"139.0.7339.0"',
-    'sec-ch-ua-full-version-list': '"Chromium";v="139.0.7339.0", "Not;A=Brand";v="99.0.0.0"',
-    'sec-ch-ua-mobile': '?1',
-    'sec-ch-ua-model': '"MTN-NX1"',
-    'sec-ch-ua-platform': '"Android"',
-    'sec-ch-ua-platform-version': '"16.0.0"',
     'sec-fetch-dest': 'document',
     'sec-fetch-mode': 'navigate',
     'sec-fetch-site': 'same-origin',
     'sec-fetch-user': '?1',
     'upgrade-insecure-requests': '1',
-    'user-agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Mobile Safari/537.36',
 }
+if browser_user_agent:
+    headers['user-agent'] = browser_user_agent
 
 response = _tracked(
     r, "GET",
     'https://pureprescriptions.com/my-account/add-payment-method/',
     headers=headers,
-    )
+)
