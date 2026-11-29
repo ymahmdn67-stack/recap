@@ -1,11 +1,17 @@
 import asyncio
 import re
 import time
+import uuid
+import json
+import base64
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Optional
 from urllib.parse import urlparse
 
 from camoufox.async_api import AsyncCamoufox
+from curl_cffi import requests
+from faker import Faker
 
 ENABLE_RECAPTCHA_V3 = False
 ENABLE_CF_TURNSTILE = True
@@ -318,7 +324,253 @@ async def run_once(
     return res
 
 
-if __name__ == "__main__":
+def log(label, response):
+    print(f"--- {label} ---")
+    print("status:", response.status_code)
+    print("body:", response.text[:500])
+    print()
+
+
+def run_checkout():
+    global cookies, browser_user_agent, cf_clearance
+
+    fake = Faker("en_US")
+    f = fake.first_name()
+    l = fake.last_name()
+    t = fake.state_abbr()
+    k = f"{f} {l}"
+    e = f"{f.lower()}.{l.lower()}@gmail.com"
+    s = fake.street_address()
+    c = fake.city()
+    p = fake.postcode()
+    ph = fake.phone_number()
+    sess = str(uuid.uuid4())
+
+    if not cf_clearance:
+        raise SystemExit("cf_clearance not extracted, cannot proceed.")
+
+    curl_cookies = dict(cookies)
+    curl_cookies["cf_clearance"] = cf_clearance
+
+    extra_headers = {"user-agent": browser_user_agent} if browser_user_agent else {}
+
+    with requests.Session(impersonate="firefox133", default_headers=True) as session:
+        session.cookies.update(curl_cookies)
+
+        r1 = session.get(
+            "https://pureprescriptions.com/product/newgreens-berrygreens/",
+            headers={
+                "referer": "https://pureprescriptions.com/product-category/best-sellers/",
+                **extra_headers,
+            },
+        )
+        log("GET product page", r1)
+
+        r2 = session.post(
+            "https://pureprescriptions.com/",
+            params={"wc-ajax": "add_to_cart"},
+            headers={
+                "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "origin": "https://pureprescriptions.com",
+                "referer": "https://pureprescriptions.com/product/newgreens-berrygreens/",
+                **extra_headers,
+            },
+            data={
+                "attribute_pa_size": "30-day-supply-canister",
+                "autoship_frequency": "",
+                "quantity": "1",
+                "product_id": "1566355",
+                "variation_id": "1566355",
+                "pp2026_notice_transport": "inline",
+            },
+        )
+        log("POST add_to_cart", r2)
+
+        checkout_response = session.get(
+            "https://pureprescriptions.com/checkout/",
+            headers={
+                "referer": "https://pureprescriptions.com/checkout/",
+                **extra_headers,
+            },
+        )
+        log("GET checkout", checkout_response)
+
+        au = None
+        m = re.search(
+            r'_braintree_client_token\s*[=:]\s*\[\s*"([^"]+)"',
+            checkout_response.text,
+            re.S,
+        )
+        if m:
+            s_token = m.group(1).strip()
+            s_token += "=" * (-len(s_token) % 4)
+            token_data = json.loads(base64.urlsafe_b64decode(s_token).decode("utf-8"))
+            au = token_data.get("authorizationFingerprint")
+            print("authorizationFingerprint:", au)
+        else:
+            print("braintree client token not found")
+
+        m = re.search(
+            r'name="woocommerce-process-checkout-nonce"[^>]*value="([^"]+)"',
+            checkout_response.text,
+        )
+        non = m.group(1) if m else None
+        print("woocommerce-process-checkout-nonce:", non)
+
+        m = re.search(r'name="_wwp_nonce"[^>]*value="([^"]+)"', checkout_response.text)
+        wwp = m.group(1) if m else None
+        print("_wwp_nonce:", wwp)
+        print()
+
+        json_data = {
+            "clientSdkMetadata": {
+                "source": "client",
+                "integration": "custom",
+                "sessionId": sess,
+            },
+            "query": (
+                "mutation TokenizeCreditCard($input: TokenizeCreditCardInput!) {"
+                "   tokenizeCreditCard(input: $input) {"
+                "     token"
+                "     creditCard {"
+                "       bin       brandCode       last4       cardholderName"
+                "       expirationMonth      expirationYear"
+                "       binData {"
+                "         prepaid         healthcare         debit"
+                "         durbinRegulated         commercial         payroll"
+                "         issuingBank         countryOfIssuance         productId"
+                "         business         consumer         purchase         corporate"
+                "       }"
+                "     }"
+                "   }"
+                " }"
+            ),
+            "variables": {
+                "input": {
+                    "creditCard": {
+                        "number": "4242424242424242",
+                        "expirationMonth": "12",
+                        "expirationYear": "2034",
+                        "cvv": "123",
+                        "billingAddress": {
+                            "postalCode": p,
+                            "streetAddress": s,
+                        },
+                    },
+                    "options": {
+                        "validate": False,
+                    },
+                },
+            },
+            "operationName": "TokenizeCreditCard",
+        }
+
+        braintree_response = session.post(
+            "https://payments.braintree-api.com/graphql",
+            headers={
+                "authorization": f"Bearer {au}",
+                "braintree-version": "2018-05-10",
+                "content-type": "application/json",
+                "origin": "https://assets.braintreegateway.com",
+                "referer": "https://assets.braintreegateway.com/",
+            },
+            json=json_data,
+        )
+        log("POST braintree graphql", braintree_response)
+
+        tok = braintree_response.json()["data"]["tokenizeCreditCard"]["token"]
+        print("tokenizeCreditCard:", tok)
+
+        client = str(uuid.uuid4())
+
+        data = [
+            ("wc_order_attribution_source_type", "typein"),
+            ("wc_order_attribution_referrer", "(none)"),
+            ("wc_order_attribution_utm_campaign", "(none)"),
+            ("wc_order_attribution_utm_source", "(direct)"),
+            ("wc_order_attribution_utm_medium", "(none)"),
+            ("wc_order_attribution_utm_content", "(none)"),
+            ("wc_order_attribution_utm_id", "(none)"),
+            ("wc_order_attribution_utm_term", "(none)"),
+            ("wc_order_attribution_utm_source_platform", "(none)"),
+            ("wc_order_attribution_utm_creative_format", "(none)"),
+            ("wc_order_attribution_utm_marketing_tactic", "(none)"),
+            ("wc_order_attribution_session_entry", "https://pureprescriptions.com/"),
+            ("wc_order_attribution_session_start_time", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+            ("wc_order_attribution_session_pages", "4"),
+            ("wc_order_attribution_session_count", "1"),
+            ("wc_order_attribution_user_agent", browser_user_agent or "Mozilla/5.0"),
+            ("checkout_qty_941247095a326f806ffd24f912e6e382", "1"),
+            ("autoship_frequency|941247095a326f806ffd24f912e6e382", "15"),
+            ("account_password", "Williams#123CR7o"),
+            ("billing_email", e),
+            ("billing_first_name", f),
+            ("billing_last_name", l),
+            ("ship_to_different_address", "1"),
+            ("shipping_first_name", f),
+            ("shipping_last_name", l),
+            ("shipping_company", k),
+            ("shipping_country", "US"),
+            ("shipping_address_1", s),
+            ("shipping_address_2", ""),
+            ("shipping_city", c),
+            ("shipping_state", t),
+            ("shipping_postcode", p),
+            ("shipping_phone", ph),
+            ("order_comments", ""),
+            ("_wwp_nonce", wwp),
+            ("_wp_http_referer", "/checkout/"),
+            ("billing_company", k),
+            ("billing_country", "US"),
+            ("billing_address_1", s),
+            ("billing_address_2", ""),
+            ("billing_city", c),
+            ("billing_state", t),
+            ("billing_postcode", p),
+            ("billing_phone", ph),
+            ("payment_method", "braintree_cc"),
+            ("braintree_cc_nonce_key", tok),
+            ("braintree_cc_device_data", f'{{"correlation_id":"{client}"}}'),
+            ("braintree_cc_3ds_nonce_key", ""),
+            ("braintree_paypal_nonce_key", ""),
+            ("braintree_paypal_device_data", f'{{"correlation_id":"{client}"}}'),
+            ("braintree_applepay_nonce_key", ""),
+            ("braintree_applepay_device_data", f'{{"correlation_id":"{client}"}}'),
+            ("woocommerce-process-checkout-nonce", non),
+            ("_wp_http_referer", "/?wc-ajax=update_order_review"),
+            ("shipping_method[0]", "flat_rate:10"),
+            ("wc-points-rewards-max-points", "0"),
+            ("pp2026_billing_same_as_shipping", "1"),
+        ]
+
+        r3 = session.post(
+            "https://pureprescriptions.com/",
+            params={"wc-ajax": "checkout"},
+            headers={
+                "accept": "application/json, text/javascript, */*; q=0.01",
+                "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "origin": "https://pureprescriptions.com",
+                "referer": "https://pureprescriptions.com/checkout/",
+                "x-requested-with": "XMLHttpRequest",
+                **extra_headers,
+            },
+            data=data,
+        )
+        log("POST checkout", r3)
+
+        r4 = session.get(
+            "https://pureprescriptions.com/my-account/add-payment-method/",
+            headers={
+                "referer": "https://pureprescriptions.com/my-account/payment-methods/",
+                **extra_headers,
+            },
+        )
+        log("GET add-payment-method", r4)
+
+
+def main():
+    global cookies, cf_clearance, cf_turnstile_token, recaptcha_v3_token, browser_user_agent
+
     start = time.time()
     result = asyncio.run(run_once())
     elapsed = time.time() - start
@@ -334,7 +586,10 @@ if __name__ == "__main__":
         print("cf_clearance value:", cf_clearance[:40] + "...")
     print("Turnstile token present:", bool(cf_turnstile_token))
     print("reCAPTCHA v3 token present:", bool(recaptcha_v3_token))
-    print("User-Agent:", browser_user_agent[:30] + "..." if browser_user_agent else "None")
+    print(
+        "User-Agent:",
+        browser_user_agent[:30] + "..." if browser_user_agent else "None",
+    )
     if result.error:
         print("Extraction error:", result.error)
     print(f"Extraction time: {elapsed:.2f}s")
@@ -343,38 +598,8 @@ if __name__ == "__main__":
     if not cf_clearance:
         raise SystemExit("cf_clearance not extracted, cannot proceed.")
 
-    from curl_cffi import requests
+    run_checkout()
 
-    curl_cookies = dict(cookies)
 
-    with requests.Session(impersonate="firefox133", default_headers=True) as session:
-        session.cookies.update(curl_cookies)
-
-        response = session.get(
-            'https://pureprescriptions.com/product/newgreens-berrygreens/',
-            headers={
-                'referer': 'https://pureprescriptions.com/product-category/best-sellers/',
-                **({'user-agent': browser_user_agent} if browser_user_agent else {}),
-            },
-        )
-        print(response.text)
-
-        response = session.post(
-            'https://pureprescriptions.com/',
-            params={'wc-ajax': 'add_to_cart'},
-            headers={
-                'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
-                'origin': 'https://pureprescriptions.com',
-                'referer': 'https://pureprescriptions.com/product/newgreens-berrygreens/',
-                **({'user-agent': browser_user_agent} if browser_user_agent else {}),
-            },
-            data={
-                'attribute_pa_size': '30-day-supply-canister',
-                'autoship_frequency': '',
-                'quantity': '1',
-                'product_id': '1566355',
-                'variation_id': '1566355',
-                'pp2026_notice_transport': 'inline',
-            },
-        )
-        print(response.text)
+if __name__ == "__main__":
+    main()
