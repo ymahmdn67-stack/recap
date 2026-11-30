@@ -10,8 +10,8 @@ from camoufox.async_api import AsyncCamoufox
 ENABLE_RECAPTCHA_V3 = False
 ENABLE_CF_TURNSTILE = True
 
-TARGET_URL = "https://pureprescriptions.com/checkout/"
-PROXY = None
+TARGET_URL = "https://pureprescriptions.com/"
+PROXY = None  # يُفضل جداً استخدام Residential Proxy هنا إذا استمر الفشل
 HEADLESS = True
 TIMEOUT = 60000
 POLL_INTERVAL = 1.0
@@ -84,7 +84,12 @@ class CloudflareGate:
         self.poll_interval = poll_interval
 
     def _launch(self):
-        options = {"headless": self.headless}
+        # التعديل الجراحي: إجبار نظام macOS وإخفاء تحذير البصمة
+        options = {
+            "headless": self.headless,
+            "i_know_what_im_doing": True,
+            "os": "macos",
+        }
         if self.proxy:
             parsed_proxy = urlparse(self.proxy)
             proxy_config = {
@@ -133,7 +138,7 @@ class CloudflareGate:
             except Exception:
                 pass
 
-            # 2. Fallback: التحقق من اكتمال التحدي وتحميل الصفحة (دون الاعتماد على cf_clearance)
+            # 2. Fallback: التحقق من اكتمال التحدي وتحميل الصفحة
             try:
                 title = await page.title()
                 html = await page.content()
@@ -154,16 +159,28 @@ class CloudflareGate:
             except Exception:
                 pass
 
-            # 3. التفاعل الحالي (النقر على المربع)
+            # 3. التفاعل الحالي (محاكاة حركة الماوس بدلاً من force=True)
             try:
                 iframe_element = page.frame_locator(self.TURNSTILE_IFRAME)
                 checkbox = iframe_element.locator("input[type='checkbox']")
                 if await checkbox.count() > 0:
-                    await checkbox.first.click(force=True, timeout=2000)
+                    # حركات ماوس بشرية
+                    await page.mouse.move(100, 200)
+                    await asyncio.sleep(0.2)
+                    await page.mouse.move(300, 400)
+                    await asyncio.sleep(0.3)
+                    
+                    await checkbox.first.hover()
+                    await asyncio.sleep(0.2)
+                    await checkbox.first.click(timeout=2000) # إزالة force=True
                 else:
                     iframe = page.locator(self.TURNSTILE_IFRAME).first
                     if await iframe.is_visible():
-                        await iframe.click(force=True, timeout=2000)
+                        await page.mouse.move(100, 200)
+                        await asyncio.sleep(0.2)
+                        await iframe.hover()
+                        await asyncio.sleep(0.2)
+                        await iframe.click(timeout=2000) # إزالة force=True
             except Exception:
                 pass
 
@@ -242,7 +259,6 @@ class CloudflareGate:
                             token, final_cookies, wait_err = await self._wait_turnstile_token(page)
                             if token:
                                 cleared = True
-                                # معالجة نتيجة الـ Fallback
                                 if token == "__TURNSTILE_FALLBACK_SUCCESS__":
                                     token = None
                                 if wait_err:
@@ -370,12 +386,15 @@ if __name__ == "__main__":
         raise SystemExit("cf_clearance not extracted, cannot proceed.")
 
     from curl_cffi import requests
+    import json
+    import base64
 
     curl_cookies = dict(cookies)
 
     with requests.Session(impersonate="firefox133", default_headers=True) as session:
         session.cookies.update(curl_cookies)
 
+        # Request 1: Product Page
         response = session.get(
             'https://pureprescriptions.com/product/newgreens-berrygreens/',
             headers={
@@ -383,8 +402,9 @@ if __name__ == "__main__":
                 **({'user-agent': browser_user_agent} if browser_user_agent else {}),
             },
         )
-        print(response.text)
+        print("Product Page Status:", response.status_code)
 
+        # Request 2: Add to Cart
         response = session.post(
             'https://pureprescriptions.com/',
             params={'wc-ajax': 'add_to_cart'},
@@ -403,4 +423,47 @@ if __name__ == "__main__":
                 'pp2026_notice_transport': 'inline',
             },
         )
-        print(response.text)
+        print("Add to Cart Status:", response.status_code)
+
+        # Request 3: Checkout Page (مع الترويسات المحسنة لتقليل كشف البوت)
+        response = session.get(
+            'https://pureprescriptions.com/checkout/',
+            headers={
+                'referer': 'https://pureprescriptions.com/cart/',
+                'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+                'accept-language': 'en-US,en;q=0.5',
+                'sec-fetch-site': 'same-origin',
+                'sec-fetch-mode': 'navigate',
+                'sec-fetch-dest': 'document',
+                'sec-fetch-user': '?1',
+                'upgrade-insecure-requests': '1',
+                'cache-control': 'max-age=0',
+                **({'user-agent': browser_user_agent} if browser_user_agent else {}),
+            },
+        )
+        print("Checkout Status:", response.status_code)
+        
+        if "Just a moment" in response.text[:2000] or response.headers.get('cf-mitigated') == 'challenge':
+            print("\n[!] Cloudflare re-challenged /checkout/. curl_cffi failed.")
+        else:
+            print("\n[+] Checkout Page loaded successfully!")
+            
+            au = None
+            m = re.search(r'_braintree_client_token\s*[=:]\s*\[\s*"([^"]+)"', response.text, re.S)
+            if m:
+                s = m.group(1).strip()
+                s += "=" * (-len(s) % 4)
+                try:
+                    token_data = json.loads(base64.urlsafe_b64decode(s).decode("utf-8"))
+                    au = token_data.get("authorizationFingerprint")
+                    print("authorizationFingerprint:", au)
+                except Exception as exc:
+                    print("braintree token decode failed:", exc)
+            else:
+                print("braintree client token not found")
+
+            m = re.search(r'name="woocommerce-process-checkout-nonce"[^>]*value="([^"]+)"', response.text)
+            print('woocommerce-process-checkout-nonce:', m.group(1) if m else None)
+
+            m = re.search(r'name="_wwp_nonce"[^>]*value="([^"]+)"', response.text)
+            print('_wwp_nonce:', m.group(1) if m else None)
