@@ -10,7 +10,7 @@ from camoufox.async_api import AsyncCamoufox
 ENABLE_RECAPTCHA_V3 = False
 ENABLE_CF_TURNSTILE = True
 
-TARGET_URL = "https://pureprescriptions.com/"
+TARGET_URL = "https://pureprescriptions.com/checkout/"
 PROXY = None
 HEADLESS = True
 TIMEOUT = 60000
@@ -125,6 +125,7 @@ class CloudflareGate:
             except Exception as exc:
                 cookie_error = f"Failed to read cookies: {exc}"
 
+            # 1. Primary: الحصول على Turnstile Token
             try:
                 token = await page.evaluate(TURNSTILE_SELECTOR_JS)
                 if token and len(token) > 20:
@@ -132,6 +133,28 @@ class CloudflareGate:
             except Exception:
                 pass
 
+            # 2. Fallback: التحقق من اكتمال التحدي وتحميل الصفحة (دون الاعتماد على cf_clearance)
+            try:
+                title = await page.title()
+                html = await page.content()
+                
+                has_markers = any(marker.lower() in html.lower() for marker in self.CHALLENGE_MARKERS)
+                has_cf_chl = "_cf_chl_opt" in html
+                
+                iframe_visible = False
+                try:
+                    iframe = page.locator(self.TURNSTILE_IFRAME).first
+                    iframe_visible = await iframe.is_visible()
+                except Exception:
+                    pass
+                    
+                if (title and "Just a moment" not in title 
+                    and not has_markers and not has_cf_chl and not iframe_visible):
+                    return "__TURNSTILE_FALLBACK_SUCCESS__", last_cookies, cookie_error
+            except Exception:
+                pass
+
+            # 3. التفاعل الحالي (النقر على المربع)
             try:
                 iframe_element = page.frame_locator(self.TURNSTILE_IFRAME)
                 checkbox = iframe_element.locator("input[type='checkbox']")
@@ -219,6 +242,9 @@ class CloudflareGate:
                             token, final_cookies, wait_err = await self._wait_turnstile_token(page)
                             if token:
                                 cleared = True
+                                # معالجة نتيجة الـ Fallback
+                                if token == "__TURNSTILE_FALLBACK_SUCCESS__":
+                                    token = None
                                 if wait_err:
                                     error_msg = wait_err
                             else:
