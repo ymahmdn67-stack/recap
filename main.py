@@ -13,7 +13,6 @@ ENABLE_CF_TURNSTILE = True
 TARGET_URL = "https://pureprescriptions.com/checkout/"
 PROXY = None
 HEADLESS = True
-TIMEOUT = 60000
 POLL_INTERVAL = 1.0
 
 RECAPTCHA_RELOAD_PATTERNS = (
