@@ -2,7 +2,7 @@ import asyncio
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 from camoufox.async_api import AsyncCamoufox
@@ -10,10 +10,10 @@ from camoufox.async_api import AsyncCamoufox
 ENABLE_RECAPTCHA_V3 = False
 ENABLE_CF_TURNSTILE = True
 
-TARGET_URL = "https://pureprescriptions.com/checkout/"
+TARGET_URL = "https://pureprescriptions.com/"
 PROXY = None
 HEADLESS = True
-TIMEOUT = 100000000000000
+TIMEOUT = 60000
 POLL_INTERVAL = 1.0
 
 RECAPTCHA_RELOAD_PATTERNS = (
@@ -52,6 +52,7 @@ class GateResult:
     error: Optional[str] = None
     page_url: Optional[str] = None
     page_title: Optional[str] = None
+    callback_result: Any = None            # ← #1: نتيجة الـ callback
 
 
 class CloudflareGate:
@@ -96,13 +97,30 @@ class CloudflareGate:
             options["proxy"] = proxy_config
         return AsyncCamoufox(**options)
 
+    # =========================================================================
+    # #3: كشف التحدي بشكل صحيح — _cf_chl_opt له الأولوية، ثم DOM Turnstile حقيقي
+    # =========================================================================
     async def _detect_challenge(self, page) -> tuple[str, Optional[str]]:
         try:
             html = await page.content()
         except Exception as exc:
             return "error", str(exc)
 
-        if "cf-turnstile-response" in html or "cf-turnstile" in html:
+        # أولوية Managed: حتى لو وُجد Turnstile input، هو جزء من managed widget
+        if "_cf_chl_opt" in html:
+            return "managed", None
+
+        # Turnstile مستقل = حقل فعلي في DOM (وليس مجرّد ذِكر في script)
+        try:
+            has_turnstile_input = await page.evaluate(
+                "() => !!document.querySelector("
+                "\"input[name='cf-turnstile-response'], "
+                "textarea[name='cf-turnstile-response']\")"
+            )
+        except Exception:
+            has_turnstile_input = False
+
+        if has_turnstile_input:
             return "turnstile", None
 
         for marker in self.CHALLENGE_MARKERS:
@@ -112,6 +130,7 @@ class CloudflareGate:
         return "clear", None
 
     async def _wait_turnstile_token(self, page) -> tuple[Optional[str], list, Optional[str]]:
+        # (بدون تغيير)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.timeout / 1000
         last_cookies = []
@@ -148,6 +167,9 @@ class CloudflareGate:
 
         return None, last_cookies, "turnstile token timeout"
 
+    # =========================================================================
+    # #3: _wait_clearance — لا "نجاح كاذب" بمجرد وجود الكوكي
+    # =========================================================================
     async def _wait_clearance(self, page) -> tuple[Optional[str], list, Optional[str]]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.timeout / 1000
@@ -162,15 +184,73 @@ class CloudflareGate:
             except Exception as exc:
                 cookie_error = f"Failed to read cookies: {exc}"
 
-            for ck in last_cookies:
-                if ck.get("name") == "cf_clearance" and ck.get("value"):
-                    return ck["value"], last_cookies, cookie_error
+            try:
+                title = await page.title()
+                html = await page.content()
+            except Exception:
+                await asyncio.sleep(self.poll_interval)
+                continue
+
+            page_cleared = (
+                "Just a moment" not in (title or "")
+                and "challenge-error-text" not in html
+                and "_cf_chl_opt" not in html
+            )
+
+            if page_cleared:
+                for ck in last_cookies:
+                    if ck.get("name") == "cf_clearance" and ck.get("value"):
+                        return ck["value"], last_cookies, cookie_error
+                return None, last_cookies, cookie_error or "page cleared but cf_clearance missing"
 
             await asyncio.sleep(self.poll_interval)
 
         return None, last_cookies, "cf_clearance timeout"
 
-    async def solve(self) -> GateResult:
+    # =========================================================================
+    # #3 (جديد): انتظار خروج Managed Challenge — مراقبة الصفحة، لا الكوكي
+    # =========================================================================
+    async def _wait_managed(self, page) -> tuple[bool, Optional[str], list, Optional[str]]:
+        """Returns (cleared, cf_clearance_or_None, cookies, error)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.timeout / 1000
+        last_cookies = []
+        cookie_error = None
+
+        while loop.time() < deadline:
+            if page.is_closed():
+                return False, None, last_cookies, "Page closed during wait"
+            try:
+                last_cookies = await page.context.cookies()
+            except Exception as exc:
+                cookie_error = f"Failed to read cookies: {exc}"
+
+            try:
+                title = await page.title()
+                html = await page.content()
+            except Exception:
+                await asyncio.sleep(self.poll_interval)
+                continue
+
+            page_cleared = (
+                "Just a moment" not in (title or "")
+                and "challenge-error-text" not in html
+                and "_cf_chl_opt" not in html
+            )
+
+            if page_cleared:
+                cf_val = None
+                for ck in last_cookies:
+                    if ck.get("name") == "cf_clearance" and ck.get("value"):
+                        cf_val = ck["value"]
+                        break
+                return True, cf_val, last_cookies, cookie_error
+
+            await asyncio.sleep(self.poll_interval)
+
+        return False, None, last_cookies, "managed challenge timeout"
+
+    async def solve(self, post_clear_callback: Optional[Callable] = None) -> GateResult:
         kind = "unknown"
         cleared = False
         token = None
@@ -182,6 +262,7 @@ class CloudflareGate:
         browser_ua = None
         recaptcha_holder = {"token": None}
         on_response = None
+        callback_result = None                      # ← #1
 
         try:
             async with self._launch() as browser:
@@ -223,6 +304,12 @@ class CloudflareGate:
                                     error_msg = wait_err
                             else:
                                 error_msg = wait_err
+                        elif kind == "managed":                     # ← #3 جديد
+                            managed_ok, cookie, final_cookies, wait_err = await self._wait_managed(page)
+                            if managed_ok:
+                                cleared = True
+                            if wait_err:
+                                error_msg = wait_err
                         elif kind == "challenge":
                             cookie, final_cookies, wait_err = await self._wait_clearance(page)
                             if cookie:
@@ -251,6 +338,14 @@ class CloudflareGate:
                             if recaptcha_holder["token"]:
                                 break
                             await asyncio.sleep(self.poll_interval)
+
+                    # ← #1: تنفيذ callback داخل المتصفح قبل إغلاقه
+                    if cleared and post_clear_callback is not None:
+                        try:
+                            callback_result = await post_clear_callback(page)
+                        except Exception as exc:
+                            cb_msg = f"post_clear_callback failed: {exc}"
+                            error_msg = f"{error_msg}; {cb_msg}" if error_msg else cb_msg
 
                 except Exception as exc:
                     error_msg = str(exc) if not error_msg else f"{error_msg}; {exc}"
@@ -296,6 +391,7 @@ class CloudflareGate:
             error=error_msg,
             page_url=page_url,
             page_title=page_title,
+            callback_result=callback_result,        # ← #1
         )
 
 
@@ -303,11 +399,12 @@ async def run_once(
     url: str = TARGET_URL,
     proxy: Optional[str] = PROXY,
     headless: bool = HEADLESS,
+    post_clear_callback: Optional[Callable] = None,   # ← #1
 ) -> GateResult:
     global cookies, cf_turnstile_token, recaptcha_v3_token, browser_user_agent, cf_clearance
 
     gate = CloudflareGate(target_url=url, proxy=proxy, headless=headless)
-    res = await gate.solve()
+    res = await gate.solve(post_clear_callback=post_clear_callback)
 
     cookies = {ck["name"]: ck["value"] for ck in res.cookies if ck.get("name")}
     cf_turnstile_token = res.token
@@ -318,9 +415,78 @@ async def run_once(
     return res
 
 
+# =============================================================================
+# #1: تنفيذ دورة الـ checkout بالكامل داخل Camoufox (لا خروج إلى curl_cffi)
+# =============================================================================
 if __name__ == "__main__":
+    PRODUCT_URL = "https://pureprescriptions.com/product/newgreens-berrygreens/"
+    CHECKOUT_URL = "https://pureprescriptions.com/checkout/"
+
+    async def _wait_until_no_challenge(page, timeout_s: int = 60) -> bool:
+        """يعيد True إذا خرجت الصفحة من تحدي Cloudflare."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        while loop.time() < deadline:
+            try:
+                title = await page.title()
+            except Exception:
+                await asyncio.sleep(0.5)
+                continue
+            if "Just a moment" not in (title or ""):
+                return True
+            await asyncio.sleep(0.5)
+        return False
+
+    async def browser_checkout(page) -> dict:
+        # 1) زيارة صفحة المنتج (تنقّل طبيعي، يحاكي المستخدم الحقيقي)
+        await page.goto(PRODUCT_URL, wait_until="domcontentloaded", timeout=TIMEOUT)
+        await _wait_until_no_challenge(page, timeout_s=30)
+        await asyncio.sleep(1)
+
+        # 2) add_to_cart عبر fetch من داخل الصفحة (نفس الجلسة، نفس TLS)
+        cart = await page.evaluate(
+            """
+            async (payload) => {
+                const body = new URLSearchParams(payload).toString();
+                const r = await fetch('/?wc-ajax=add_to_cart', {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: {'content-type': 'application/x-www-form-urlencoded; charset=UTF-8'},
+                    body
+                });
+                return { status: r.status, text: await r.text() };
+            }
+            """,
+            {
+                'attribute_pa_size': '30-day-supply-canister',
+                'autoship_frequency': '',
+                'quantity': '1',
+                'product_id': '1566355',
+                'variation_id': '1566355',
+                'pp2026_notice_transport': 'inline',
+            },
+        )
+
+        # 3) الانتقال إلى /checkout/ داخل نفس الجلسة (يتولّى المتصفح Referer + sec-fetch-*)
+        await page.goto(CHECKOUT_URL, wait_until="domcontentloaded", timeout=TIMEOUT)
+
+        # 4) انتظار خروج Managed Challenge
+        cleared = await _wait_until_no_challenge(page, timeout_s=60)
+        await asyncio.sleep(2)  # استقرار JS
+
+        final_url = page.url
+        html = await page.content()
+        return {
+            "cart_status": cart.get("status"),
+            "cart_snippet": (cart.get("text") or "")[:300],
+            "checkout_cleared": cleared,
+            "checkout_html": html,
+            "checkout_url": final_url,
+            "checkout_title": await page.title(),
+        }
+
     start = time.time()
-    result = asyncio.run(run_once())
+    result = asyncio.run(run_once(post_clear_callback=browser_checkout))
     elapsed = time.time() - start
 
     print("=" * 40)
@@ -340,78 +506,52 @@ if __name__ == "__main__":
     print(f"Extraction time: {elapsed:.2f}s")
     print("=" * 40)
 
-    if not cf_clearance:
-        raise SystemExit("cf_clearance not extracted, cannot proceed.")
+    if not result.cleared:
+        raise SystemExit("Challenge not cleared on /, cannot proceed.")
+
+    cb = result.callback_result
+    if not cb:
+        raise SystemExit("browser_checkout did not return a result — aborting.")
+
+    print()
+    print("=" * 40)
+    print("BROWSER-NATIVE CHECKOUT SUMMARY")
+    print("=" * 40)
+    print("Cart status:", cb.get("cart_status"))
+    print("Checkout URL:", cb.get("checkout_url"))
+    print("Checkout title:", cb.get("checkout_title"))
+    print("Checkout cleared:", cb.get("checkout_cleared"))
+
+    if not cb.get("checkout_cleared") or "Just a moment" in (cb.get("checkout_title") or ""):
+        raise SystemExit(
+            "Managed Challenge on /checkout/ did NOT clear inside browser. "
+            f"Title: {cb.get('checkout_title')!r}. Try HEADLESS=False أو warm-up إضافي."
+        )
+
+    checkout_html = cb.get("checkout_html") or ""
+    print("Checkout HTML size:", len(checkout_html), "bytes")
 
     import json
     import base64
-    from curl_cffi import requests
 
-    curl_cookies = dict(cookies)
-
-    with requests.Session(impersonate="firefox133", default_headers=True) as session:
-        session.cookies.update(curl_cookies)
-
-        response = session.get(
-            'https://pureprescriptions.com/product/newgreens-berrygreens/',
-            headers={
-                'referer': 'https://pureprescriptions.com/product-category/best-sellers/',
-                **({'user-agent': browser_user_agent} if browser_user_agent else {}),
-            },
-        )
-        print(response.text)
-
-        response = session.post(
-            'https://pureprescriptions.com/',
-            params={'wc-ajax': 'add_to_cart'},
-            headers={
-                'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
-                'origin': 'https://pureprescriptions.com',
-                'referer': 'https://pureprescriptions.com/product/newgreens-berrygreens/',
-                **({'user-agent': browser_user_agent} if browser_user_agent else {}),
-            },
-            data={
-                'attribute_pa_size': '30-day-supply-canister',
-                'autoship_frequency': '',
-                'quantity': '1',
-                'product_id': '1566355',
-                'variation_id': '1566355',
-                'pp2026_notice_transport': 'inline',
-            },
-        )
-        print(response.text)
-
-        # Request 3: fetch checkout page + extract Braintree token & nonces
-        response = session.get(
-            'https://pureprescriptions.com/checkout/',
-            headers={
-                'referer': 'https://pureprescriptions.com/checkout/',
-                **({'user-agent': browser_user_agent} if browser_user_agent else {}),
-            },
-        )
-        print(response.text)
-
-        au = None
-
-        m = re.search(
-            r'_braintree_client_token\s*[=:]\s*\[\s*"([^"]+)"',
-            response.text,
-            re.S,
-        )
-
-        if m:
-            s = m.group(1).strip()
-            s += "=" * (-len(s) % 4)
+    au = None
+    m = re.search(r'_braintree_client_token\s*[=:]\s*\[\s*"([^"]+)"', checkout_html, re.S)
+    if m:
+        s = m.group(1).strip()
+        s += "=" * (-len(s) % 4)
+        try:
             token_data = json.loads(base64.urlsafe_b64decode(s).decode("utf-8"))
             au = token_data.get("authorizationFingerprint")
             print("authorizationFingerprint:", au)
-        else:
-            print("braintree client token not found")
+        except Exception as exc:
+            print("braintree token decode failed:", exc)
+    else:
+        print("braintree client token not found in checkout HTML")
 
-        m = re.search(r'name="woocommerce-process-checkout-nonce"[^>]*value="([^"]+)"', response.text)
-        non = m.group(1) if m else None
-        print('woocommerce-process-checkout-nonce:', non)
+    m = re.search(r'name="woocommerce-process-checkout-nonce"[^>]*value="([^"]+)"', checkout_html)
+    non = m.group(1) if m else None
+    print('woocommerce-process-checkout-nonce:', non)
 
-        m = re.search(r'name="_wwp_nonce"[^>]*value="([^"]+)"', response.text)
-        wwp = m.group(1) if m else None
-        print('_wwp_nonce:', wwp)
+    m = re.search(r'name="_wwp_nonce"[^>]*value="([^"]+)"', checkout_html)
+    wwp = m.group(1) if m else None
+    print('_wwp_nonce:', wwp)
