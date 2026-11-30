@@ -10,7 +10,7 @@ from camoufox.async_api import AsyncCamoufox
 ENABLE_RECAPTCHA_V3 = False
 ENABLE_CF_TURNSTILE = True
 
-TARGET_URL = "https://pureprescriptions.com/"
+TARGET_URL = "https://pureprescriptions.com/checkout/"
 PROXY = None
 HEADLESS = True
 TIMEOUT = 60000
