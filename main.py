@@ -11,7 +11,8 @@ ENABLE_RECAPTCHA_V3 = False
 ENABLE_CF_TURNSTILE = True
 
 TARGET_URL = "https://pureprescriptions.com/checkout/"
-PROXY = None  # يُفضل جداً استخدام Residential Proxy هنا إذا استمر الفشل
+# في أعلى الملف
+PROXY = "http://krake73891:kraken@proxies.toolz.ovh:8443"  # يُفضل جداً استخدام Residential Proxy هنا إذا استمر الفشل
 HEADLESS = False
 TIMEOUT = 60000
 POLL_INTERVAL = 1.0
