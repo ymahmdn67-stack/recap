@@ -1,19 +1,23 @@
 import asyncio
 import re
 import time
+import logging
 from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlparse
 
 from camoufox.async_api import AsyncCamoufox
 
+# إعداد نظام تسجيل الأخطاء (Logging)
+logger = logging.getLogger(__name__)
+if not logger.handlers:
+    logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
+
 ENABLE_RECAPTCHA_V3 = False
 ENABLE_CF_TURNSTILE = True
 
 TARGET_URL = "https://pureprescriptions.com/checkout/"
-# تم وضع البروكسي الذي أرسلته
 PROXY = None
-# يجب أن يكون False لكي يعمل مع xvfb-run
 HEADLESS = False 
 TIMEOUT = 60000
 POLL_INTERVAL = 1.0
@@ -64,8 +68,6 @@ class CloudflareGate:
         "cf-browser-verification",
         "challenge-platform",
     )
-    TURNSTILE_INPUT = "input[name='cf-turnstile-response']"
-    TURNSTILE_TEXTAREA = "textarea[name='cf-turnstile-response']"
 
     def __init__(
         self,
@@ -86,7 +88,6 @@ class CloudflareGate:
         self.poll_interval = poll_interval
 
     def _launch(self):
-        # التعديلات الجراحية: تمويه macOS + إخفاء البصمة + مزامنة الـ GeoIP مع البروكسي
         options = {
             "headless": self.headless,
             "i_know_what_im_doing": True,
@@ -105,6 +106,7 @@ class CloudflareGate:
         return AsyncCamoufox(**options)
 
     async def _detect_challenge(self, page) -> tuple[str, Optional[str]]:
+        # لم يتم المساس بهذا المنطق بناءً على طلبك
         try:
             html = await page.content()
         except Exception as exc:
@@ -120,28 +122,33 @@ class CloudflareGate:
         return "clear", None
 
     async def _wait_turnstile_token(self, page) -> tuple[Optional[str], list, Optional[str]]:
+        """
+        تم تعديل هذه الدالة جراحياً:
+        1. إزالة الاعتماد على الـ Token كشرط أساسي.
+        2. المراقبة المستمرة لاكتمال التحقق في الجلسة.
+        3. تمييز حالات النجاح (Cleared) عن استمرار التحدي.
+        4. تسجيل الأخطاء بدلاً من تجاهلها.
+        """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.timeout / 1000
         last_cookies = []
         cookie_error = None
 
+        logger.debug("بدء انتظار اكتمال تحقق Turnstile المرتبط بالجلسة...")
+
         while loop.time() < deadline:
             if page.is_closed():
+                logger.error("تم إغلاق الصفحة أثناء انتظار Turnstile.")
                 return None, last_cookies, "Page closed during wait"
+            
             try:
                 last_cookies = await page.context.cookies()
             except Exception as exc:
                 cookie_error = f"Failed to read cookies: {exc}"
+                logger.warning(f"تعذر قراءة الكوكيز: {exc}")
 
-            # 1. Primary: الحصول على Turnstile Token
-            try:
-                token = await page.evaluate(TURNSTILE_SELECTOR_JS)
-                if token and len(token) > 20:
-                    return token, last_cookies, cookie_error
-            except Exception:
-                pass
-
-            # 2. Fallback: التحقق من اكتمال التحدي وتحميل الصفحة
+            # --- 1. مراقبة حالة التحقق في الجلسة (معيار النجاح الجديد) ---
+            is_cleared = False
             try:
                 title = await page.title()
                 html = await page.content()
@@ -153,43 +160,60 @@ class CloudflareGate:
                 try:
                     iframe = page.locator(self.TURNSTILE_IFRAME).first
                     iframe_visible = await iframe.is_visible()
-                except Exception:
-                    pass
-                    
+                except Exception as iframe_exc:
+                    logger.debug(f"خطأ أثناء فحص ظهور الإطار (iframe): {iframe_exc}")
+
+                # شروط اكتمال التحقق
                 if (title and "Just a moment" not in title 
                     and not has_markers and not has_cf_chl and not iframe_visible):
-                    return "__TURNSTILE_FALLBACK_SUCCESS__", last_cookies, cookie_error
-            except Exception:
-                pass
+                    is_cleared = True
+            except Exception as exc:
+                logger.debug(f"خطأ أثناء قراءة حالة الصفحة: {exc}")
 
-            # 3. التفاعل: محاكاة حركة الماوس والنقر الذكي على الـ iframe
+            if is_cleared:
+                logger.info("اكتمل التحقق بنجاح في الجلسة! محاولة استخراج التوكن (كإجراء إضافي)...")
+                # محاولة استخراج التوكن كإجراء إضافي، لكنه ليس شرطاً للنجاح
+                token = None
+                try:
+                    token = await page.evaluate(TURNSTILE_SELECTOR_JS)
+                except Exception as exc:
+                    logger.debug(f"لم يتم العثور على التوكن بعد اكتمال التحقق: {exc}")
+                
+                # إذا لم يوجد توكن، نعيد علامة النجاح الخاصة
+                return (token if token else "__CLEARED_WITHOUT_TOKEN__"), last_cookies, cookie_error
+
+            # --- 2. التفاعل (محاكاة حركة الماوس) ---
             try:
                 iframe_locator = page.locator(self.TURNSTILE_IFRAME).first
                 if await iframe_locator.count() > 0:
-                    # حركات ماوس عشوائية
                     await page.mouse.move(100, 200)
                     await asyncio.sleep(0.3)
                     await page.mouse.move(250, 350)
                     await asyncio.sleep(0.2)
                     
-                    # الحصول على إحداثيات الـ iframe
-                    iframe_box = await iframe_locator.bounding_box()
-                    if iframe_box:
-                        # النقر على الجانب الأيسر من الـ iframe حيث يوجد الـ Checkbox
-                        x = iframe_box["x"] + 30
-                        y = iframe_box["y"] + (iframe_box["height"] / 2)
-                        
-                        await page.mouse.move(x, y)
-                        await asyncio.sleep(0.3)
-                        await page.mouse.click(x, y)
-            except Exception:
-                pass
+                    frame = page.frame_locator(self.TURNSTILE_IFRAME)
+                    checkbox = frame.locator("input[type='checkbox']")
+                    if await checkbox.count() > 0:
+                        await checkbox.first.hover()
+                        await asyncio.sleep(0.2)
+                        await checkbox.first.click(timeout=2000)
+                    else:
+                        body = frame.locator("body")
+                        if await body.count() > 0:
+                            await body.hover()
+                            await asyncio.sleep(0.2)
+                            await body.click(timeout=2000)
+            except Exception as exc:
+                # تسجيل الخطأ بدلاً من تجاهله
+                logger.debug(f"فشل التفاعل مع تحدي Turnstile: {exc}")
 
             await asyncio.sleep(self.poll_interval)
 
-        return None, last_cookies, "turnstile token timeout"
+        logger.error("انتهت المهلة المحددة دون اكتمال تحقق Turnstile.")
+        return None, last_cookies, "turnstile timeout: challenge did not clear"
 
     async def _wait_clearance(self, page) -> tuple[Optional[str], list, Optional[str]]:
+        # لم يتم المساس بهذا المنطق بناءً على طلبك
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.timeout / 1000
         last_cookies = []
@@ -237,8 +261,8 @@ class CloudflareGate:
                                 m = re.search(r'rresp","(.+?)"', text)
                                 if m:
                                     recaptcha_holder["token"] = m.group(1)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug(f"reCAPTCHA parsing error: {exc}")
                     page.on("response", on_response)
 
                 try:
@@ -246,8 +270,8 @@ class CloudflareGate:
 
                     try:
                         browser_ua = await page.evaluate("navigator.userAgent")
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(f"Failed to get UA: {exc}")
 
                     await asyncio.sleep(2)
 
@@ -257,16 +281,19 @@ class CloudflareGate:
                         if kind == "error":
                             error_msg = f"Detection failed: {detect_err}"
                         elif kind == "turnstile":
+                            # تم التعديل هنا للتعامل مع النتيجة الجديدة
                             token, final_cookies, wait_err = await self._wait_turnstile_token(page)
                             if token:
                                 cleared = True
-                                if token == "__TURNSTILE_FALLBACK_SUCCESS__":
+                                # إذا كانت النتيجة هي إشارة النجاح بدون توكن، نقوم بتصفير المتغير
+                                if token == "__CLEARED_WITHOUT_TOKEN__":
                                     token = None
                                 if wait_err:
                                     error_msg = wait_err
                             else:
                                 error_msg = wait_err
                         elif kind == "challenge":
+                            # لم يتم المساس بهذا المسار بناءً على طلبك
                             cookie, final_cookies, wait_err = await self._wait_clearance(page)
                             if cookie:
                                 cleared = True
@@ -301,8 +328,8 @@ class CloudflareGate:
                     if on_response is not None:
                         try:
                             page.remove_listener("response", on_response)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug(f"Failed to remove listener: {exc}")
 
                     if not page.is_closed():
                         try:
@@ -316,8 +343,8 @@ class CloudflareGate:
                         page_url = page.url
                         try:
                             page_title = await page.title()
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug(f"Failed to get title: {exc}")
                     elif not error_msg:
                         error_msg = "Page or browser closed unexpectedly before completion"
 
@@ -385,86 +412,3 @@ if __name__ == "__main__":
 
     if not cf_clearance:
         raise SystemExit("cf_clearance not extracted, cannot proceed.")
-
-    from curl_cffi import requests
-    import json
-    import base64
-
-    curl_cookies = dict(cookies)
-
-    with requests.Session(impersonate="firefox133", default_headers=True) as session:
-        session.cookies.update(curl_cookies)
-
-        # Request 1: Product Page
-        response = session.get(
-            'https://pureprescriptions.com/product/newgreens-berrygreens/',
-            headers={
-                'referer': 'https://pureprescriptions.com/product-category/best-sellers/',
-                **({'user-agent': browser_user_agent} if browser_user_agent else {}),
-            },
-        )
-        print("Product Page Status:", response.status_code)
-
-        # Request 2: Add to Cart
-        response = session.post(
-            'https://pureprescriptions.com/',
-            params={'wc-ajax': 'add_to_cart'},
-            headers={
-                'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
-                'origin': 'https://pureprescriptions.com',
-                'referer': 'https://pureprescriptions.com/product/newgreens-berrygreens/',
-                **({'user-agent': browser_user_agent} if browser_user_agent else {}),
-            },
-            data={
-                'attribute_pa_size': '30-day-supply-canister',
-                'autoship_frequency': '',
-                'quantity': '1',
-                'product_id': '1566355',
-                'variation_id': '1566355',
-                'pp2026_notice_transport': 'inline',
-            },
-        )
-        print("Add to Cart Status:", response.status_code)
-
-        # Request 3: Checkout Page (مع الترويسات المحسنة لتقليل كشف البوت)
-        response = session.get(
-            'https://pureprescriptions.com/checkout/',
-            headers={
-                'referer': 'https://pureprescriptions.com/cart/',
-                'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-                'accept-language': 'en-US,en;q=0.5',
-                'sec-fetch-site': 'same-origin',
-                'sec-fetch-mode': 'navigate',
-                'sec-fetch-dest': 'document',
-                'sec-fetch-user': '?1',
-                'upgrade-insecure-requests': '1',
-                'cache-control': 'max-age=0',
-                **({'user-agent': browser_user_agent} if browser_user_agent else {}),
-            },
-        )
-        print("Checkout Status:", response.status_code)
-        
-        if "Just a moment" in response.text[:2000] or response.headers.get('cf-mitigated') == 'challenge':
-            print("\n[!] Cloudflare re-challenged /checkout/. curl_cffi failed.")
-        else:
-            print("\n[+] Checkout Page loaded successfully!")
-            
-            au = None
-            m = re.search(r'_braintree_client_token\s*[=:]\s*\[\s*"([^"]+)"', response.text, re.S)
-            if m:
-                s = m.group(1).strip()
-                s += "=" * (-len(s) % 4)
-                try:
-                    token_data = json.loads(base64.urlsafe_b64decode(s).decode("utf-8"))
-                    au = token_data.get("authorizationFingerprint")
-                    print("authorizationFingerprint:", au)
-                except Exception as exc:
-                    print("braintree token decode failed:", exc)
-            else:
-                print("braintree client token not found")
-
-            m = re.search(r'name="woocommerce-process-checkout-nonce"[^>]*value="([^"]+)"', response.text)
-            print('woocommerce-process-checkout-nonce:', m.group(1) if m else None)
-
-            m = re.search(r'name="_wwp_nonce"[^>]*value="([^"]+)"', response.text)
-            print('_wwp_nonce:', m.group(1) if m else None)
