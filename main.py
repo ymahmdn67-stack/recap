@@ -28,11 +28,14 @@ if DIAGNOSTIC_MODE:
 else:
     logger = logging.getLogger(__name__)
 
+# =====================================================================
+# إعدادات الكود الأساسية
+# =====================================================================
 ENABLE_RECAPTCHA_V3 = False
 ENABLE_CF_TURNSTILE = True
 
 TARGET_URL = "https://pureprescriptions.com/checkout/"
-PROXY = None
+PROXY = None  # تم إيقاف البروكسي بناءً على طلبك للاختبار
 HEADLESS = False 
 TIMEOUT = 60000
 POLL_INTERVAL = 1.0
@@ -76,8 +79,9 @@ class GateResult:
 
 
 class CloudflareGate:
-    # تم التعديل: توسيع المحدد ليشمل title و id لضمان العثور على الإطار
-    TURNSTILE_IFRAME = "iframe[src*='challenges.cloudflare.com'], iframe[title*='Cloudflare']"
+    # نطاقات واسعة لاكتشاف جميع أنواع تحديات Cloudflare
+    TURNSTILE_IFRAME = "iframe[src*='challenge-platform'], iframe[src*='challenges.cloudflare.com'], #challenge-stage iframe, #challenge-stage"
+    
     CHALLENGE_MARKERS = (
         "Just a moment",
         "Checking your browser",
@@ -155,14 +159,12 @@ class CloudflareGate:
             
             try:
                 last_cookies = await page.context.cookies()
-                
                 if DIAGNOSTIC_MODE:
                     current_names = {ck["name"] for ck in last_cookies}
                     new_cookies = current_names - previous_cookie_names
                     if new_cookies:
                         logger.info(f"New cookies detected: {list(new_cookies)}")
                         previous_cookie_names = current_names
-
             except Exception as exc:
                 cookie_error = f"Failed to read cookies: {exc}"
                 if DIAGNOSTIC_MODE: logger.warning(f"Cookie read error: {exc}")
@@ -175,24 +177,25 @@ class CloudflareGate:
                 has_markers = any(marker.lower() in html.lower() for marker in self.CHALLENGE_MARKERS)
                 has_cf_chl = "_cf_chl_opt" in html
                 
-                # تم التعديل: استخدام bounding_box بدلاً من is_visible للإطارات العابرة للنطاقات
+                # 1. اكتشاف الإطار بواسطة bounding_box (أكثر دقة في البيئات الوهمية)
                 iframe_visible = False
                 try:
-                    iframe = page.locator(self.TURNSTILE_IFRAME).first
-                    if await iframe.count() > 0:
-                        box = await iframe.bounding_box()
+                    locator = page.locator(self.TURNSTILE_IFRAME).first
+                    if await locator.count() > 0:
+                        box = await locator.bounding_box()
                         iframe_visible = box is not None
-                except Exception as iframe_exc:
-                    if DIAGNOSTIC_MODE: logger.debug(f"Iframe check exception: {iframe_exc}")
+                except Exception:
+                    pass
 
-                if DIAGNOSTIC_MODE and iteration % 3 == 0:
+                if DIAGNOSTIC_MODE and iteration % 5 == 0:
                     logger.debug(f"[Loop #{iteration}] Title='{title}', IframeVisible={iframe_visible}, _cf_chl_opt={has_cf_chl}")
 
+                # معيار النجاح: اختفاء كل علامات التحدي
                 if (title and "Just a moment" not in title 
                     and not has_markers and not has_cf_chl and not iframe_visible):
                     is_cleared = True
             except Exception as exc:
-                if DIAGNOSTIC_MODE: logger.error(f"Exception in state check: {traceback.format_exc()}")
+                if DIAGNOSTIC_MODE: logger.error(f"Exception in state check: {exc}")
 
             if is_cleared:
                 if DIAGNOSTIC_MODE: 
@@ -202,45 +205,33 @@ class CloudflareGate:
                 token = None
                 try:
                     token = await page.evaluate(TURNSTILE_SELECTOR_JS)
-                except Exception as exc:
-                    if DIAGNOSTIC_MODE: logger.debug(f"Token not found after clear: {exc}")
+                except Exception:
+                    pass
                 
                 return (token if token else "__CLEARED_WITHOUT_TOKEN__"), last_cookies, cookie_error
 
-            # --- تحسين التفاعل (Interaction) ---
+            # 2. التفاعل بالنقر المباشر على الإحداثيات
             try:
-                iframe_locator = page.locator(self.TURNSTILE_IFRAME).first
-                iframe_count = await iframe_locator.count()
-                
-                if iframe_count > 0:
-                    await page.mouse.move(100, 200)
-                    await asyncio.sleep(0.3)
-                    await page.mouse.move(250, 350)
-                    await asyncio.sleep(0.2)
-                    
-                    frame = page.frame_locator(self.TURNSTILE_IFRAME).first
-                    checkbox = frame.locator("input[type='checkbox']")
-                    cb_count = await checkbox.count()
-                    
-                    if DIAGNOSTIC_MODE and iteration % 3 == 0: 
-                        logger.debug(f"[Loop] Interaction check: iframe_count={iframe_count}, cb_count={cb_count}")
-                    
-                    if cb_count > 0:
-                        await checkbox.first.hover()
+                locator = page.locator(self.TURNSTILE_IFRAME).first
+                if await locator.count() > 0:
+                    box = await locator.bounding_box()
+                    if box:
+                        # النقر على الجانب الأيسر من الصندوق (مكان المربع)
+                        target_x = box["x"] + 30
+                        target_y = box["y"] + (box["height"] / 2)
+                        
+                        # حركة ماوس طبيعية قبل النقر
+                        await page.mouse.move(target_x - 50, target_y - 50)
+                        await asyncio.sleep(0.3)
+                        await page.mouse.move(target_x, target_y)
                         await asyncio.sleep(0.2)
-                        await checkbox.first.click(timeout=2000)
-                        if DIAGNOSTIC_MODE: logger.debug("[Loop] Clicked Checkbox inside iframe.")
-                    else:
-                        body = frame.locator("body")
-                        if await body.count() > 0:
-                            await body.hover()
-                            await asyncio.sleep(0.2)
-                            await body.click(timeout=2000)
-                            if DIAGNOSTIC_MODE: logger.debug("[Loop] Clicked Body inside iframe.")
+                        await page.mouse.click(target_x, target_y)
+                        
+                        if DIAGNOSTIC_MODE and iteration % 5 == 0:
+                            logger.debug(f"[Loop] Clicked challenge box at ({target_x}, {target_y})")
                 else:
-                    if DIAGNOSTIC_MODE and iteration % 3 == 0:
-                        logger.debug("[Loop] No iframe found to interact with.")
-
+                    if DIAGNOSTIC_MODE and iteration % 5 == 0:
+                        logger.debug("[Loop] Challenge box locator not found.")
             except Exception as exc:
                 if DIAGNOSTIC_MODE: 
                     logger.debug(f"Interaction failed: {exc}")
@@ -302,7 +293,6 @@ class CloudflareGate:
                 if DIAGNOSTIC_MODE:
                     page.on("pageerror", lambda exc: logger.error(f"[JS PAGE ERROR] {exc}"))
                     
-                    # تم التعديل: فلترة الضجيج (CSP و Permissions Policy) لتسجيل الأخطاء المفيدة فقط
                     def log_console(msg):
                         text = msg.text
                         if "Content-Security-Policy" in text or "Permissions Policy" in text:
