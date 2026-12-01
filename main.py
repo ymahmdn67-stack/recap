@@ -28,14 +28,11 @@ if DIAGNOSTIC_MODE:
 else:
     logger = logging.getLogger(__name__)
 
-# =====================================================================
-# إعدادات الكود الأساسية
-# =====================================================================
 ENABLE_RECAPTCHA_V3 = False
 ENABLE_CF_TURNSTILE = True
 
 TARGET_URL = "https://pureprescriptions.com/checkout/"
-PROXY = None  # تم إيقاف البروكسي بناءً على طلبك للاختبار
+PROXY = None 
 HEADLESS = False 
 TIMEOUT = 60000
 POLL_INTERVAL = 1.0
@@ -79,8 +76,8 @@ class GateResult:
 
 
 class CloudflareGate:
-    # نطاقات واسعة لاكتشاف جميع أنواع تحديات Cloudflare
-    TURNSTILE_IFRAME = "iframe[src*='challenge-platform'], iframe[src*='challenges.cloudflare.com'], #challenge-stage iframe, #challenge-stage"
+    # البحث الشامل عن أي إطار تحدي
+    TURNSTILE_IFRAME = "iframe[src*='challenge-platform'], iframe[src*='challenges.cloudflare.com']"
     
     CHALLENGE_MARKERS = (
         "Just a moment",
@@ -167,7 +164,6 @@ class CloudflareGate:
                         previous_cookie_names = current_names
             except Exception as exc:
                 cookie_error = f"Failed to read cookies: {exc}"
-                if DIAGNOSTIC_MODE: logger.warning(f"Cookie read error: {exc}")
 
             is_cleared = False
             try:
@@ -177,7 +173,6 @@ class CloudflareGate:
                 has_markers = any(marker.lower() in html.lower() for marker in self.CHALLENGE_MARKERS)
                 has_cf_chl = "_cf_chl_opt" in html
                 
-                # 1. اكتشاف الإطار بواسطة bounding_box (أكثر دقة في البيئات الوهمية)
                 iframe_visible = False
                 try:
                     locator = page.locator(self.TURNSTILE_IFRAME).first
@@ -190,7 +185,6 @@ class CloudflareGate:
                 if DIAGNOSTIC_MODE and iteration % 5 == 0:
                     logger.debug(f"[Loop #{iteration}] Title='{title}', IframeVisible={iframe_visible}, _cf_chl_opt={has_cf_chl}")
 
-                # معيار النجاح: اختفاء كل علامات التحدي
                 if (title and "Just a moment" not in title 
                     and not has_markers and not has_cf_chl and not iframe_visible):
                     is_cleared = True
@@ -210,31 +204,62 @@ class CloudflareGate:
                 
                 return (token if token else "__CLEARED_WITHOUT_TOKEN__"), last_cookies, cookie_error
 
-            # 2. التفاعل بالنقر المباشر على الإحداثيات
+            # --- التعديل الجراحي: الحقن المباشر بالجافاسكربت للبحث عن المربع داخل الإطارات ---
+            clicked = False
             try:
-                locator = page.locator(self.TURNSTILE_IFRAME).first
-                if await locator.count() > 0:
-                    box = await locator.bounding_box()
-                    if box:
-                        # النقر على الجانب الأيسر من الصندوق (مكان المربع)
-                        target_x = box["x"] + 30
-                        target_y = box["y"] + (box["height"] / 2)
-                        
-                        # حركة ماوس طبيعية قبل النقر
-                        await page.mouse.move(target_x - 50, target_y - 50)
-                        await asyncio.sleep(0.3)
-                        await page.mouse.move(target_x, target_y)
-                        await asyncio.sleep(0.2)
-                        await page.mouse.click(target_x, target_y)
-                        
-                        if DIAGNOSTIC_MODE and iteration % 5 == 0:
-                            logger.debug(f"[Loop] Clicked challenge box at ({target_x}, {target_y})")
-                else:
+                # نبحث في جميع الـ frames عن المربع وننقر عليه برمجياً
+                click_result = await page.evaluate("""
+                    () => {
+                        // 1. محاولة النقر على المربع إذا كان في الإطار الرئيسي
+                        let cb = document.querySelector("input[type='checkbox']");
+                        if (cb && cb.offsetParent !== null) { cb.click(); return "clicked_main"; }
+
+                        // 2. البحث في جميع الإطارات
+                        let iframes = document.querySelectorAll("iframe");
+                        for (let i = 0; i < iframes.length; i++) {
+                            try {
+                                let innerDoc = iframes[i].contentDocument || iframes[i].contentWindow.document;
+                                let innerCb = innerDoc.querySelector("input[type='checkbox']");
+                                if (innerCb) {
+                                    innerCb.click(); 
+                                    return "clicked_iframe_" + i;
+                                }
+                            } catch (e) {
+                                // تجاهل أخطاء الوصول للإطارات (Cross-Origin)
+                            }
+                        }
+                        return "not_found";
+                    }
+                """)
+                
+                if click_result != "not_found":
+                    clicked = True
                     if DIAGNOSTIC_MODE and iteration % 5 == 0:
-                        logger.debug("[Loop] Challenge box locator not found.")
+                        logger.debug(f"[Loop] Clicked via JS: {click_result}")
+                elif DIAGNOSTIC_MODE and iteration % 5 == 0:
+                    logger.debug("[Loop] JS could not find checkbox. Trying mouse coords...")
+                    
             except Exception as exc:
                 if DIAGNOSTIC_MODE: 
-                    logger.debug(f"Interaction failed: {exc}")
+                    logger.debug(f"JS click failed: {exc}")
+
+            # إذا فشل النقر بالجافاسكربت، نجرب النقر بالإحداثيات كخطة بديلة
+            if not clicked:
+                try:
+                    locator = page.locator(self.TURNSTILE_IFRAME).first
+                    if await locator.count() > 0:
+                        box = await locator.bounding_box()
+                        if box:
+                            target_x = box["x"] + 30
+                            target_y = box["y"] + (box["height"] / 2)
+                            
+                            await page.mouse.move(target_x - 50, target_y - 50)
+                            await asyncio.sleep(0.3)
+                            await page.mouse.move(target_x, target_y)
+                            await asyncio.sleep(0.2)
+                            await page.mouse.click(target_x, target_y)
+                except Exception:
+                    pass
 
             await asyncio.sleep(self.poll_interval)
 
@@ -295,7 +320,7 @@ class CloudflareGate:
                     
                     def log_console(msg):
                         text = msg.text
-                        if "Content-Security-Policy" in text or "Permissions Policy" in text:
+                        if "Content-Security-Policy" in text or "Permissions Policy" in text or "WebGPU is disabled" in text:
                             return
                         if msg.type in ['error', 'warning']:
                             logger.debug(f"[CONSOLE {msg.type}] {text}")
