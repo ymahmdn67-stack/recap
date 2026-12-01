@@ -12,7 +12,7 @@ ENABLE_CF_TURNSTILE = True
 
 TARGET_URL = "https://pureprescriptions.com/checkout/"
 # تم وضع البروكسي الذي أرسلته
-PROXY = "http://krake73891:kraken@proxies.toolz.ovh:8443"
+PROXY = None
 # يجب أن يكون False لكي يعمل مع xvfb-run
 HEADLESS = False 
 TIMEOUT = 60000
