@@ -11,9 +11,10 @@ ENABLE_RECAPTCHA_V3 = False
 ENABLE_CF_TURNSTILE = True
 
 TARGET_URL = "https://pureprescriptions.com/checkout/"
-# في أعلى الملف
-PROXY = "http://krake73891:kraken@proxies.toolz.ovh:8443"  # يُفضل جداً استخدام Residential Proxy هنا إذا استمر الفشل
-HEADLESS = False
+# تم وضع البروكسي الذي أرسلته
+PROXY = "http://krake73891:kraken@proxies.toolz.ovh:8443"
+# يجب أن يكون False لكي يعمل مع xvfb-run
+HEADLESS = False 
 TIMEOUT = 60000
 POLL_INTERVAL = 1.0
 
@@ -85,11 +86,12 @@ class CloudflareGate:
         self.poll_interval = poll_interval
 
     def _launch(self):
-        # التعديل الجراحي: إجبار نظام macOS وإخفاء تحذير البصمة
+        # التعديلات الجراحية: تمويه macOS + إخفاء البصمة + مزامنة الـ GeoIP مع البروكسي
         options = {
             "headless": self.headless,
             "i_know_what_im_doing": True,
             "os": "macos",
+            "geoip": True,
         }
         if self.proxy:
             parsed_proxy = urlparse(self.proxy)
@@ -160,28 +162,26 @@ class CloudflareGate:
             except Exception:
                 pass
 
-            # 3. التفاعل الحالي (محاكاة حركة الماوس بدلاً من force=True)
+            # 3. التفاعل: محاكاة حركة الماوس والنقر الذكي على الـ iframe
             try:
-                iframe_element = page.frame_locator(self.TURNSTILE_IFRAME)
-                checkbox = iframe_element.locator("input[type='checkbox']")
-                if await checkbox.count() > 0:
-                    # حركات ماوس بشرية
+                iframe_locator = page.locator(self.TURNSTILE_IFRAME).first
+                if await iframe_locator.count() > 0:
+                    # حركات ماوس عشوائية
                     await page.mouse.move(100, 200)
-                    await asyncio.sleep(0.2)
-                    await page.mouse.move(300, 400)
                     await asyncio.sleep(0.3)
-                    
-                    await checkbox.first.hover()
+                    await page.mouse.move(250, 350)
                     await asyncio.sleep(0.2)
-                    await checkbox.first.click(timeout=2000) # إزالة force=True
-                else:
-                    iframe = page.locator(self.TURNSTILE_IFRAME).first
-                    if await iframe.is_visible():
-                        await page.mouse.move(100, 200)
-                        await asyncio.sleep(0.2)
-                        await iframe.hover()
-                        await asyncio.sleep(0.2)
-                        await iframe.click(timeout=2000) # إزالة force=True
+                    
+                    # الحصول على إحداثيات الـ iframe
+                    iframe_box = await iframe_locator.bounding_box()
+                    if iframe_box:
+                        # النقر على الجانب الأيسر من الـ iframe حيث يوجد الـ Checkbox
+                        x = iframe_box["x"] + 30
+                        y = iframe_box["y"] + (iframe_box["height"] / 2)
+                        
+                        await page.mouse.move(x, y)
+                        await asyncio.sleep(0.3)
+                        await page.mouse.click(x, y)
             except Exception:
                 pass
 
