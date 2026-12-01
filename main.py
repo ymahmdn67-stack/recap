@@ -12,7 +12,7 @@ ENABLE_CF_TURNSTILE = True
 
 TARGET_URL = "https://pureprescriptions.com/checkout/"
 PROXY = None  # يُفضل جداً استخدام Residential Proxy هنا إذا استمر الفشل
-HEADLESS = True
+HEADLESS = False
 TIMEOUT = 60000
 POLL_INTERVAL = 1.0
 
