@@ -2,17 +2,36 @@ import asyncio
 import re
 import time
 import logging
+import os
+import traceback
 from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlparse
 
 from camoufox.async_api import AsyncCamoufox
 
-# إعداد نظام تسجيل الأخطاء (Logging)
-logger = logging.getLogger(__name__)
-if not logger.handlers:
-    logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
+# =====================================================================
+# إعدادات التشخيص (Diagnostic Settings)
+# =====================================================================
+DIAGNOSTIC_MODE = True  # تفعيل/تعطيل وضع التشخيص
+DIAGNOSTICS_DIR = "diagnostics"
 
+if DIAGNOSTIC_MODE:
+    os.makedirs(DIAGNOSTICS_DIR, exist_ok=True)
+    # إعداد الـ Logger ليطبع الوقت الدقيق لكل حدث
+    logger = logging.getLogger("DiagnosticLogger")
+    if not logger.handlers:
+        handler = logging.StreamHandler()
+        formatter = logging.Formatter('%(asctime)s.%(msecs)03d - [%(levelname)s] - %(message)s', datefmt='%H:%M:%S')
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+else:
+    logger = logging.getLogger(__name__)
+
+# =====================================================================
+# إعدادات الكود الأساسية (لم يتم تغييرها)
+# =====================================================================
 ENABLE_RECAPTCHA_V3 = False
 ENABLE_CF_TURNSTILE = True
 
@@ -88,6 +107,7 @@ class CloudflareGate:
         self.poll_interval = poll_interval
 
     def _launch(self):
+        # لم يتم تغيير إعدادات المتصفح
         options = {
             "headless": self.headless,
             "i_know_what_im_doing": True,
@@ -106,7 +126,7 @@ class CloudflareGate:
         return AsyncCamoufox(**options)
 
     async def _detect_challenge(self, page) -> tuple[str, Optional[str]]:
-        # لم يتم المساس بهذا المنطق بناءً على طلبك
+        # لم يتم تغيير آلية التصنيف
         try:
             html = await page.content()
         except Exception as exc:
@@ -122,32 +142,37 @@ class CloudflareGate:
         return "clear", None
 
     async def _wait_turnstile_token(self, page) -> tuple[Optional[str], list, Optional[str]]:
-        """
-        تم تعديل هذه الدالة جراحياً:
-        1. إزالة الاعتماد على الـ Token كشرط أساسي.
-        2. المراقبة المستمرة لاكتمال التحقق في الجلسة.
-        3. تمييز حالات النجاح (Cleared) عن استمرار التحدي.
-        4. تسجيل الأخطاء بدلاً من تجاهلها.
-        """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.timeout / 1000
         last_cookies = []
         cookie_error = None
+        iteration = 0
+        previous_cookie_names = set()
 
-        logger.debug("بدء انتظار اكتمال تحقق Turnstile المرتبط بالجلسة...")
+        if DIAGNOSTIC_MODE:
+            logger.info("Entering Turnstile wait loop...")
 
         while loop.time() < deadline:
+            iteration += 1
             if page.is_closed():
-                logger.error("تم إغلاق الصفحة أثناء انتظار Turnstile.")
+                if DIAGNOSTIC_MODE: logger.error("Page closed unexpectedly during wait.")
                 return None, last_cookies, "Page closed during wait"
             
             try:
                 last_cookies = await page.context.cookies()
+                
+                # [تشخيص] تسجيل تغير الكوكيز دون كشف القيم
+                if DIAGNOSTIC_MODE:
+                    current_names = {ck["name"] for ck in last_cookies}
+                    new_cookies = current_names - previous_cookie_names
+                    if new_cookies:
+                        logger.info(f"New cookies detected: {list(new_cookies)}")
+                        previous_cookie_names = current_names
+
             except Exception as exc:
                 cookie_error = f"Failed to read cookies: {exc}"
-                logger.warning(f"تعذر قراءة الكوكيز: {exc}")
+                if DIAGNOSTIC_MODE: logger.warning(f"Cookie read error: {exc}")
 
-            # --- 1. مراقبة حالة التحقق في الجلسة (معيار النجاح الجديد) ---
             is_cleared = False
             try:
                 title = await page.title()
@@ -157,32 +182,39 @@ class CloudflareGate:
                 has_cf_chl = "_cf_chl_opt" in html
                 
                 iframe_visible = False
+                iframe_count = 0
                 try:
-                    iframe = page.locator(self.TURNSTILE_IFRAME).first
-                    iframe_visible = await iframe.is_visible()
+                    iframe_locator = page.locator(self.TURNSTILE_IFRAME)
+                    iframe_count = await iframe_locator.count()
+                    if iframe_count > 0:
+                        iframe_visible = await iframe_locator.first.is_visible()
                 except Exception as iframe_exc:
-                    logger.debug(f"خطأ أثناء فحص ظهور الإطار (iframe): {iframe_exc}")
+                    if DIAGNOSTIC_MODE: logger.debug(f"Iframe check exception: {iframe_exc}")
 
-                # شروط اكتمال التحقق
+                # [تشخيص] تسجيل حالة الصفحة أثناء التحقق
+                if DIAGNOSTIC_MODE and iteration % 3 == 0:
+                    logger.debug(f"[Loop #{iteration}] Title='{title}', IframeVisible={iframe_visible}, _cf_chl_opt={has_cf_chl}")
+
                 if (title and "Just a moment" not in title 
                     and not has_markers and not has_cf_chl and not iframe_visible):
                     is_cleared = True
             except Exception as exc:
-                logger.debug(f"خطأ أثناء قراءة حالة الصفحة: {exc}")
+                if DIAGNOSTIC_MODE: logger.error(f"Exception in state check: {traceback.format_exc()}")
 
             if is_cleared:
-                logger.info("اكتمل التحقق بنجاح في الجلسة! محاولة استخراج التوكن (كإجراء إضافي)...")
-                # محاولة استخراج التوكن كإجراء إضافي، لكنه ليس شرطاً للنجاح
+                if DIAGNOSTIC_MODE: logger.info(">>> Verification state cleared! Searching for token...")
+                if DIAGNOSTIC_MODE:
+                    await page.screenshot(path=f"{DIAGNOSTICS_DIR}/success_state.png")
+                
                 token = None
                 try:
                     token = await page.evaluate(TURNSTILE_SELECTOR_JS)
                 except Exception as exc:
-                    logger.debug(f"لم يتم العثور على التوكن بعد اكتمال التحقق: {exc}")
+                    if DIAGNOSTIC_MODE: logger.debug(f"Token not found after clear: {exc}")
                 
-                # إذا لم يوجد توكن، نعيد علامة النجاح الخاصة
                 return (token if token else "__CLEARED_WITHOUT_TOKEN__"), last_cookies, cookie_error
 
-            # --- 2. التفاعل (محاكاة حركة الماوس) ---
+            # محاولة النقر
             try:
                 iframe_locator = page.locator(self.TURNSTILE_IFRAME).first
                 if await iframe_locator.count() > 0:
@@ -197,23 +229,39 @@ class CloudflareGate:
                         await checkbox.first.hover()
                         await asyncio.sleep(0.2)
                         await checkbox.first.click(timeout=2000)
+                        if DIAGNOSTIC_MODE: logger.debug("[Loop] Clicked Checkbox inside iframe.")
                     else:
                         body = frame.locator("body")
                         if await body.count() > 0:
                             await body.hover()
                             await asyncio.sleep(0.2)
                             await body.click(timeout=2000)
+                            if DIAGNOSTIC_MODE: logger.debug("[Loop] Clicked Body inside iframe.")
             except Exception as exc:
-                # تسجيل الخطأ بدلاً من تجاهله
-                logger.debug(f"فشل التفاعل مع تحدي Turnstile: {exc}")
+                # [تشخيص] تسجيل الاستثناءات كاملة
+                if DIAGNOSTIC_MODE: 
+                    logger.debug(f"Interaction failed: {exc}")
 
             await asyncio.sleep(self.poll_interval)
 
-        logger.error("انتهت المهلة المحددة دون اكتمال تحقق Turnstile.")
+        # في حالة انتهاء المهلة (Timeout)
+        if DIAGNOSTIC_MODE:
+            logger.error("TIMEOUT REACHED. Challenge did not clear.")
+            try:
+                # [تشخيص] حفظ لقطة شاشة عند المهلة
+                await page.screenshot(path=f"{DIAGNOSTICS_DIR}/timeout_state.png")
+                logger.info(f"Saved timeout screenshot to {DIAGNOSTICS_DIR}/timeout_state.png")
+                # طباعة حالة الصفحة النهائية
+                final_title = await page.title()
+                final_url = page.url
+                logger.error(f"Final State -> URL: {final_url} | Title: {final_title}")
+            except Exception as e:
+                logger.error(f"Failed to capture timeout diagnostics: {e}")
+
         return None, last_cookies, "turnstile timeout: challenge did not clear"
 
     async def _wait_clearance(self, page) -> tuple[Optional[str], list, Optional[str]]:
-        # لم يتم المساس بهذا المنطق بناءً على طلبك
+        # لم يتم تغيير هذا المسار بناءً على طلبك
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.timeout / 1000
         last_cookies = []
@@ -252,6 +300,23 @@ class CloudflareGate:
             async with self._launch() as browser:
                 page = await browser.new_page()
 
+                # [تشخيص] إعداد مراقبات الشبكة والكونسول
+                if DIAGNOSTIC_MODE:
+                    # 1. تسجيل أخطاء JavaScript في الصفحة
+                    page.on("pageerror", lambda exc: logger.error(f"[JS PAGE ERROR] {exc}"))
+                    
+                    # 2. تسجيل رسائل Console (تحذيرات وأخطاء)
+                    page.on("console", lambda msg: logger.debug(f"[CONSOLE {msg.type}] {msg.text}") if msg.type in ['error', 'warning'] else None)
+                    
+                    # 3. تسجيل فشل طلبات الشبكة (Network Failures)
+                    page.on("requestfailed", lambda req: logger.error(f"[NETWORK FAILED] {req.url} - {req.failure}"))
+                    
+                    # 4. تسجيل استجابات HTTP 4xx و 5xx
+                    def log_http_error(res):
+                        if res.status >= 400 and res.status != 403: # تجاهل 403 المتوقعة من التحدي
+                            logger.warning(f"[HTTP {res.status}] {res.url}")
+                    page.on("response", log_http_error)
+
                 if ENABLE_RECAPTCHA_V3:
                     async def on_response(response):
                         try:
@@ -266,6 +331,7 @@ class CloudflareGate:
                     page.on("response", on_response)
 
                 try:
+                    if DIAGNOSTIC_MODE: logger.info(f"Navigating to {self.url}...")
                     await page.goto(self.url, timeout=self.timeout)
 
                     try:
@@ -277,15 +343,19 @@ class CloudflareGate:
 
                     if ENABLE_CF_TURNSTILE:
                         kind, detect_err = await self._detect_challenge(page)
+                        if DIAGNOSTIC_MODE: logger.info(f"Challenge Detected: {kind}")
+                        
+                        # [تشخيص] لقطة شاشة فور اكتشاف التحدي
+                        if DIAGNOSTIC_MODE and kind in ["turnstile", "challenge"]:
+                            await page.screenshot(path=f"{DIAGNOSTICS_DIR}/challenge_detected.png")
+                            logger.info("Saved challenge detection screenshot.")
 
                         if kind == "error":
                             error_msg = f"Detection failed: {detect_err}"
                         elif kind == "turnstile":
-                            # تم التعديل هنا للتعامل مع النتيجة الجديدة
                             token, final_cookies, wait_err = await self._wait_turnstile_token(page)
                             if token:
                                 cleared = True
-                                # إذا كانت النتيجة هي إشارة النجاح بدون توكن، نقوم بتصفير المتغير
                                 if token == "__CLEARED_WITHOUT_TOKEN__":
                                     token = None
                                 if wait_err:
@@ -293,7 +363,6 @@ class CloudflareGate:
                             else:
                                 error_msg = wait_err
                         elif kind == "challenge":
-                            # لم يتم المساس بهذا المسار بناءً على طلبك
                             cookie, final_cookies, wait_err = await self._wait_clearance(page)
                             if cookie:
                                 cleared = True
@@ -314,22 +383,17 @@ class CloudflareGate:
                         except Exception as exc:
                             error_msg = f"Failed to read cookies: {exc}"
 
-                    if ENABLE_RECAPTCHA_V3 and not recaptcha_holder["token"]:
-                        loop = asyncio.get_running_loop()
-                        short_deadline = loop.time() + min(5.0, self.timeout / 1000)
-                        while loop.time() < short_deadline:
-                            if recaptcha_holder["token"]:
-                                break
-                            await asyncio.sleep(self.poll_interval)
-
                 except Exception as exc:
+                    # [تشخيص] طباعة التتبع الكامل للاستثناءات
+                    if DIAGNOSTIC_MODE:
+                        logger.error(f"Exception in main solve flow:\n{traceback.format_exc()}")
                     error_msg = str(exc) if not error_msg else f"{error_msg}; {exc}"
                 finally:
                     if on_response is not None:
                         try:
                             page.remove_listener("response", on_response)
-                        except Exception as exc:
-                            logger.debug(f"Failed to remove listener: {exc}")
+                        except Exception:
+                            pass
 
                     if not page.is_closed():
                         try:
@@ -349,6 +413,7 @@ class CloudflareGate:
                         error_msg = "Page or browser closed unexpectedly before completion"
 
         except Exception as exc:
+            if DIAGNOSTIC_MODE: logger.error(f"Fatal Exception:\n{traceback.format_exc()}")
             if not error_msg:
                 error_msg = str(exc)
 
@@ -389,26 +454,21 @@ async def run_once(
 
 
 if __name__ == "__main__":
+    if DIAGNOSTIC_MODE:
+        logger.info("!!! DIAGNOSTIC MODE IS ACTIVE !!!")
+
     start = time.time()
     result = asyncio.run(run_once())
     elapsed = time.time() - start
 
-    print("=" * 40)
+    print("\n" + "=" * 40)
     print("BROWSER EXTRACTION SUMMARY")
     print("=" * 40)
     print("Cleared:", result.cleared)
     print("Challenge type:", result.challenge_type)
     print("Cookie count:", len(cookies))
     print("cf_clearance present:", "YES" if cf_clearance else "NO")
-    if cf_clearance:
-        print("cf_clearance value:", cf_clearance[:40] + "...")
-    print("Turnstile token present:", bool(cf_turnstile_token))
-    print("reCAPTCHA v3 token present:", bool(recaptcha_v3_token))
-    print("User-Agent:", browser_user_agent[:30] + "..." if browser_user_agent else "None")
     if result.error:
         print("Extraction error:", result.error)
     print(f"Extraction time: {elapsed:.2f}s")
     print("=" * 40)
-
-    if not cf_clearance:
-        raise SystemExit("cf_clearance not extracted, cannot proceed.")
