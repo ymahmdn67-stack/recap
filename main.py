@@ -1,466 +1,157 @@
-import asyncio
-import re
-import time
-import logging
 import os
-import traceback
-import random
-from dataclasses import dataclass, field
-from typing import Optional
-from urllib.parse import urlparse
-
+import time
+import asyncio
+from camoufox import DefaultAddons
 from camoufox.async_api import AsyncCamoufox
+from loguru import logger
 
-# =====================================================================
-# إعدادات التشخيص (Diagnostic Settings)
-# =====================================================================
-DIAGNOSTIC_MODE = True 
+# إعدادات التشخيص
+DIAGNOSTIC_MODE = True
 DIAGNOSTICS_DIR = "diagnostics"
 
-if DIAGNOSTIC_MODE:
-    os.makedirs(DIAGNOSTICS_DIR, exist_ok=True)
-    logger = logging.getLogger("DiagnosticLogger")
-    if not logger.handlers:
-        handler = logging.StreamHandler()
-        formatter = logging.Formatter('%(asctime)s.%(msecs)03d - [%(levelname)s] - %(message)s', datefmt='%H:%M:%S')
-        handler.setFormatter(formatter)
-        logger.addHandler(handler)
-        logger.setLevel(logging.DEBUG)
-else:
-    logger = logging.getLogger(__name__)
+# إعدادات التشغيل (تم تحديث الرابط والـ Sitekey)
+URL = "https://pureprescriptions.com/checkout/"
+SITEKEY = "0x4AAAAAAFcVrKHAij8dSduf"
 
-ENABLE_RECAPTCHA_V3 = False
-ENABLE_CF_TURNSTILE = True
-
-TARGET_URL = "https://pureprescriptions.com/checkout/"
-PROXY = None 
-HEADLESS = False 
-TIMEOUT = 60000
-POLL_INTERVAL = 1.0
-
-RECAPTCHA_RELOAD_PATTERNS = (
-    "recaptcha/api2/reload",
-    "recaptcha/enterprise/reload",
-)
-
-TURNSTILE_SELECTOR_JS = """
-(() => {
-const el = document.querySelector("input[name='cf-turnstile-response']")
-|| document.querySelector("textarea[name='cf-turnstile-response']");
-return el ? el.value : null;
-})()
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Lite Solver</title>
+    <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback" async="" defer=""></script>
+</head>
+<body>
+    <!-- cf turnstile -->
+    <p id="ip-display"></p>
+</body>
+</html>
 """
 
-cookies: dict = {}
-cf_turnstile_token: Optional[str] = None
-recaptcha_v3_token: Optional[str] = None
-browser_user_agent: Optional[str] = None
-cf_clearance: Optional[str] = None
+async def monitor_network(response):
+    """مراقبة الاستجابات الشبكية لالتقاط لحظة إصدار cf_clearance"""
+    if "challenge-platform" in response.url:
+        try:
+            headers = await response.all_headers()
+            if "set-cookie" in headers and "cf_clearance" in headers["set-cookie"]:
+                logger.success("[NETWORK] تم التقاط استجابة تحتوي على Set-Cookie: cf_clearance")
+        except Exception:
+            pass
 
-
-def get_cf_clearance() -> Optional[str]:
-    return cookies.get("cf_clearance") or cf_clearance
-
-
-@dataclass
-class GateResult:
-    cleared: bool
-    cookie: Optional[str] = None
-    token: Optional[str] = None
-    recaptcha_v3_token: Optional[str] = None
-    user_agent: Optional[str] = None
-    cookies: list = field(default_factory=list)
-    challenge_type: str = "unknown"
-    error: Optional[str] = None
-    page_url: Optional[str] = None
-    page_title: Optional[str] = None
-
-
-class CloudflareGate:
-    # البحث الشامل عن أي إطار تحدي
-    TURNSTILE_IFRAME = "iframe[src*='challenge-platform'], iframe[src*='challenges.cloudflare.com']"
+async def main():
+    start_time = time.time()
+    logger.info("بدء تشغيل المتصفح (Camoufox)...")
     
-    CHALLENGE_MARKERS = (
-        "Just a moment",
-        "Checking your browser",
-        "cf-browser-verification",
-        "challenge-platform",
+    # إعداد مجلد التشخيص
+    if DIAGNOSTIC_MODE:
+        os.makedirs(DIAGNOSTICS_DIR, exist_ok=True)
+
+    # 1. تشغيل Camoufox مرة واحدة
+    camoufox = AsyncCamoufox(
+        headless=False, # يجب أن يكون False ليتيح للمستخدم الإغلاق اليدوي
+        exclude_addons=[DefaultAddons.UBO],
+        args=["--no-sandbox", "--disable-dev-shm-usage"]
     )
+    
+    try:
+        browser = await camoufox.start()
+    except Exception as e:
+        logger.error(f"فشل تشغيل المتصفح: {e}")
+        return
 
-    def __init__(
-        self,
-        target_url: str,
-        proxy: Optional[str] = None,
-        headless: bool = True,
-        timeout: int = TIMEOUT,
-        poll_interval: float = POLL_INTERVAL,
-    ):
-        parsed = urlparse(target_url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError(f"invalid target url: {target_url}")
-
-        self.url = target_url
-        self.proxy = proxy
-        self.headless = headless
-        self.timeout = timeout
-        self.poll_interval = poll_interval
-
-    def _launch(self):
-        options = {
-            "headless": self.headless,
-            "i_know_what_im_doing": True,
-            "os": "macos",
-            "geoip": True,
-        }
-        if self.proxy:
-            parsed_proxy = urlparse(self.proxy)
-            proxy_config = {
-                "server": f"{parsed_proxy.scheme}://{parsed_proxy.hostname}:{parsed_proxy.port}"
-            }
-            if parsed_proxy.username and parsed_proxy.password:
-                proxy_config["username"] = parsed_proxy.username
-                proxy_config["password"] = parsed_proxy.password
-            options["proxy"] = proxy_config
-        return AsyncCamoufox(**options)
-
-    async def _detect_challenge(self, page) -> tuple[str, Optional[str]]:
-        try:
-            html = await page.content()
-        except Exception as exc:
-            return "error", str(exc)
-
-        if "cf-turnstile-response" in html or "cf-turnstile" in html:
-            return "turnstile", None
-
-        for marker in self.CHALLENGE_MARKERS:
-            if marker.lower() in html.lower():
-                return "challenge", None
-
-        return "clear", None
-
-    async def _wait_turnstile_token(self, page) -> tuple[Optional[str], list, Optional[str]]:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.timeout / 1000
-        last_cookies = []
-        cookie_error = None
-        iteration = 0
-        previous_cookie_names = set()
+    # 2. إنشاء سياق وصفحة واحدة
+    context = await browser.new_context()
+    page = await context.new_page()
+    
+    # تسجيل مراقب الشبكة
+    page.on("response", monitor_network)
+    
+    try:
+        # 3. إنشاء الواجهة الاصطناعية
+        logger.info("جاري إعداد الواجهة الاصطناعية...")
+        url_with_slash = URL + "/" if not URL.endswith("/") else URL
+        turnstile_div = f'<div class="cf-turnstile" style="background: white;" data-sitekey="{SITEKEY}"></div>'
+        page_data = HTML_TEMPLATE.replace("<!-- cf turnstile -->", turnstile_div)
         
-        # متغيرات لمحاكاة السلوك البشري
-        last_click_time = 0
-        click_cooldown = 5.0  # لا تنقر أكثر من مرة كل 5 ثوانٍ
-
+        # اعتراض التنقل وتقديم الصفحة الاصطناعية
+        await page.route(url_with_slash, lambda route: route.fulfill(body=page_data, status=200))
+        await page.goto(url_with_slash)
+        await page.eval_on_selector("//div[@class='cf-turnstile']", "el => el.style.width = '70px'")
+        
+        # لقطة شاشة بعد تحميل الواجهة
         if DIAGNOSTIC_MODE:
-            logger.info("Entering Turnstile wait loop...")
+            await page.screenshot(path=os.path.join(DIAGNOSTICS_DIR, "01_ui_loaded.png"))
+            logger.info(f"[DIAGNOSTIC] تم حفظ لقطة شاشة الواجهة. (الوقت: {round(time.time() - start_time, 2)}ث)")
 
-        while loop.time() < deadline:
-            iteration += 1
-            if page.is_closed():
-                if DIAGNOSTIC_MODE: logger.error("Page closed unexpectedly during wait.")
-                return None, last_cookies, "Page closed during wait"
-            
+        logger.info("بدء إدارة التحقق...")
+        token_found = False
+        
+        # 4. إدارة التحقق (محاولات النقر)
+        for attempt in range(30):
             try:
-                last_cookies = await page.context.cookies()
-                if DIAGNOSTIC_MODE:
-                    current_names = {ck["name"] for ck in last_cookies}
-                    new_cookies = current_names - previous_cookie_names
-                    if new_cookies:
-                        logger.info(f"New cookies detected: {list(new_cookies)}")
-                        previous_cookie_names = current_names
-            except Exception as exc:
-                cookie_error = f"Failed to read cookies: {exc}"
+                turnstile_check = await page.input_value("[name=cf-turnstile-response]", timeout=400)
+                if turnstile_check == "":
+                    await page.locator("//div[@class='cf-turnstile']").click(timeout=400)
+                    await asyncio.sleep(0.2)
+                else:
+                    elapsed = round(time.time() - start_time, 2)
+                    logger.success(f"تم العثور على التوكن بنجاح بعد {attempt + 1} محاولات. (الوقت: {elapsed}ث)")
+                    token_found = True
+                    break
+            except Exception:
+                pass
 
-            is_cleared = False
-            try:
-                title = await page.title()
-                html = await page.content()
-                
-                has_markers = any(marker.lower() in html.lower() for marker in self.CHALLENGE_MARKERS)
-                has_cf_chl = "_cf_chl_opt" in html
-                has_cf_clearance_cookie = any(ck.get("name") == "cf_clearance" for ck in last_cookies)
-
-                if DIAGNOSTIC_MODE and iteration % 5 == 0:
-                    logger.debug(f"[Loop #{iteration}] Title='{title}', _cf_chl_opt={has_cf_chl}, cf_clearance={has_cf_clearance_cookie}")
-
-                if has_cf_clearance_cookie or (title and "Just a moment" not in title 
-                    and not has_markers and not has_cf_chl):
-                    is_cleared = True
-            except Exception as exc:
-                if DIAGNOSTIC_MODE: logger.error(f"Exception in state check: {exc}")
-
-            if is_cleared:
-                if DIAGNOSTIC_MODE: 
-                    logger.info(">>> Verification state cleared! Searching for token...")
-                    await page.screenshot(path=f"{DIAGNOSTICS_DIR}/success_state.png")
-                
-                token = None
-                try:
-                    token = await page.evaluate(TURNSTILE_SELECTOR_JS)
-                except Exception:
-                    pass
-                
-                return (token if token else "__CLEARED_WITHOUT_TOKEN__"), last_cookies, cookie_error
-
-            # --- [SURGICAL IMPROVEMENT] Human-like Mouse Interaction ---
+        if not token_found:
+            logger.error(f"فشل في العثور على التوكن بعد انتهاء المحاولات. (الوقت: {round(time.time() - start_time, 2)}ث)")
+        
+        # 5. مراقبة حالة الجلسة وإصدار cf_clearance
+        logger.info("بدء مرحلة المراقبة (10 ثوانٍ)...")
+        clearance_found = False
+        for _ in range(10):
+            cookies = await context.cookies()
+            # البحث عن الكوكي دون طباعة قيمته
+            if any(c['name'] == 'cf_clearance' for c in cookies):
+                logger.success("[COOKIE] تم تأكيد وجود cf_clearance مخزن في BrowserContext.")
+                clearance_found = True
+                break
+            await asyncio.sleep(1)
             
-            current_time = loop.time()
-            if current_time - last_click_time > click_cooldown:
-                clicked = False
-                try:
-                    # البحث عن إطار Turnstile المرئي
-                    iframes = await page.locator(self.TURNSTILE_IFRAME).all()
-                    for iframe in iframes:
-                        box = await iframe.bounding_box()
-                        if box and box["width"] > 0 and box["height"] > 0:
-                            # إحداثيات المربع: يسار الإطار + 30 بكسل، ومنتصف الارتفاع
-                            target_x = box["x"] + 30
-                            target_y = box["y"] + (box["height"] / 2)
-                            
-                            # محاكاة حركة الماوس البشرية (من نقطة عشوائية إلى الهدف)
-                            start_x = target_x - random.randint(50, 100)
-                            start_y = target_y - random.randint(50, 100)
-                            
-                            await page.mouse.move(start_x, start_y)
-                            await asyncio.sleep(random.uniform(0.2, 0.4))
-                            
-                            # التحرك نحو الهدف بخطوات (steps) لمحاكاة الاستمرارية
-                            await page.mouse.move(target_x, target_y, steps=random.randint(15, 25))
-                            await asyncio.sleep(random.uniform(0.3, 0.7))
-                            
-                            # النقر
-                            await page.mouse.click(target_x, target_y)
-                            clicked = True
-                            last_click_time = current_time
-                            
-                            if DIAGNOSTIC_MODE:
-                                logger.info(f"[Loop #{iteration}] Human-like click at ({target_x:.1f}, {target_y:.1f})")
-                            break # تم النقر، اخرج من حلقة الإطارات
-                except Exception as exc:
-                    if DIAGNOSTIC_MODE and iteration % 5 == 0:
-                        logger.debug(f"Human-like click failed: {exc}")
-
-            await asyncio.sleep(self.poll_interval)
-
+        if not clearance_found:
+            logger.warning("[COOKIE] لم يتم العثور على cf_clearance في الكوكيز حتى الآن.")
+            
+        # لقطة شاشة عند انتهاء الاختبار (نجاح أو فشل)
         if DIAGNOSTIC_MODE:
-            logger.error("TIMEOUT REACHED. Challenge did not clear.")
+            await page.screenshot(path=os.path.join(DIAGNOSTICS_DIR, "02_test_finished.png"))
+            logger.info(f"[DIAGNOSTIC] تم حفظ لقطة شاشة نهاية الاختبار. (الوقت: {round(time.time() - start_time, 2)}ث)")
+
+    except Exception as e:
+        logger.error(f"حدث خطأ غير متوقع أثناء التشغيل: {e}")
+        if DIAGNOSTIC_MODE and 'page' in locals() and not page.is_closed():
             try:
-                await page.screenshot(path=f"{DIAGNOSTICS_DIR}/timeout_state.png")
-                logger.info(f"Saved timeout screenshot to {DIAGNOSTICS_DIR}/timeout_state.png")
-                final_title = await page.title()
-                final_url = page.url
-                logger.error(f"Final State -> URL: {final_url} | Title: {final_title}")
-            except Exception as e:
-                logger.error(f"Failed to capture timeout diagnostics: {e}")
+                await page.screenshot(path=os.path.join(DIAGNOSTICS_DIR, "error_screenshot.png"))
+                logger.info("[DIAGNOSTIC] تم حفظ لقطة شاشة للخطأ.")
+            except:
+                pass
 
-        return None, last_cookies, "turnstile timeout: challenge did not clear"
-
-    async def _wait_clearance(self, page) -> tuple[Optional[str], list, Optional[str]]:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.timeout / 1000
-        last_cookies = []
-        cookie_error = None
-
-        while loop.time() < deadline:
-            if page.is_closed():
-                return None, last_cookies, "Page closed during wait"
-            try:
-                last_cookies = await page.context.cookies()
-            except Exception as exc:
-                cookie_error = f"Failed to read cookies: {exc}"
-
-            for ck in last_cookies:
-                if ck.get("name") == "cf_clearance" and ck.get("value"):
-                    return ck["value"], last_cookies, cookie_error
-
-            await asyncio.sleep(self.poll_interval)
-
-        return None, last_cookies, "cf_clearance timeout"
-
-    async def solve(self) -> GateResult:
-        kind = "unknown"
-        cleared = False
-        token = None
-        cookie = None
-        final_cookies = []
-        error_msg = None
-        page_url = None
-        page_title = None
-        browser_ua = None
-        recaptcha_holder = {"token": None}
-        on_response = None
-
-        try:
-            async with self._launch() as browser:
-                page = await browser.new_page()
-
-                if DIAGNOSTIC_MODE:
-                    page.on("pageerror", lambda exc: logger.error(f"[JS PAGE ERROR] {exc}"))
-                    
-                    def log_console(msg):
-                        text = msg.text
-                        if "Content-Security-Policy" in text or "Permissions Policy" in text or "WebGPU is disabled" in text:
-                            return
-                        if msg.type in ['error', 'warning']:
-                            logger.debug(f"[CONSOLE {msg.type}] {text}")
-                    
-                    page.on("console", log_console)
-                    page.on("requestfailed", lambda req: logger.error(f"[NETWORK FAILED] {req.url} - {req.failure}"))
-                    
-                    def log_http_error(res):
-                        if res.status >= 400 and res.status != 403: 
-                            logger.warning(f"[HTTP {res.status}] {res.url}")
-                    page.on("response", log_http_error)
-
-                if ENABLE_RECAPTCHA_V3:
-                    async def on_response(response):
-                        try:
-                            if any(p in response.url for p in RECAPTCHA_RELOAD_PATTERNS):
-                                raw = await response.body()
-                                text = raw.decode("utf-8", errors="ignore")
-                                m = re.search(r'rresp","(.+?)"', text)
-                                if m:
-                                    recaptcha_holder["token"] = m.group(1)
-                        except Exception as exc:
-                            logger.debug(f"reCAPTCHA parsing error: {exc}")
-                    page.on("response", on_response)
-
-                try:
-                    if DIAGNOSTIC_MODE: logger.info(f"Navigating to {self.url}...")
-                    await page.goto(self.url, timeout=self.timeout)
-
-                    try:
-                        browser_ua = await page.evaluate("navigator.userAgent")
-                    except Exception as exc:
-                        logger.debug(f"Failed to get UA: {exc}")
-
-                    await asyncio.sleep(2)
-
-                    if ENABLE_CF_TURNSTILE:
-                        kind, detect_err = await self._detect_challenge(page)
-                        if DIAGNOSTIC_MODE: logger.info(f"Challenge Detected: {kind}")
-                        
-                        if DIAGNOSTIC_MODE and kind in ["turnstile", "challenge"]:
-                            await page.screenshot(path=f"{DIAGNOSTICS_DIR}/challenge_detected.png")
-                            logger.info("Saved challenge detection screenshot.")
-
-                        if kind == "error":
-                            error_msg = f"Detection failed: {detect_err}"
-                        elif kind == "turnstile":
-                            token, final_cookies, wait_err = await self._wait_turnstile_token(page)
-                            if token:
-                                cleared = True
-                                if token == "__CLEARED_WITHOUT_TOKEN__":
-                                    token = None
-                                if wait_err:
-                                    error_msg = wait_err
-                            else:
-                                error_msg = wait_err
-                        elif kind == "challenge":
-                            cookie, final_cookies, wait_err = await self._wait_clearance(page)
-                            if cookie:
-                                cleared = True
-                                if wait_err:
-                                    error_msg = wait_err
-                            else:
-                                error_msg = wait_err
-                        else:
-                            try:
-                                final_cookies = await page.context.cookies()
-                                cleared = True
-                            except Exception as exc:
-                                error_msg = f"Failed to read cookies: {exc}"
-                    else:
-                        try:
-                            final_cookies = await page.context.cookies()
-                            cleared = True
-                        except Exception as exc:
-                            error_msg = f"Failed to read cookies: {exc}"
-
-                except Exception as exc:
-                    if DIAGNOSTIC_MODE:
-                        logger.error(f"Exception in main solve flow:\n{traceback.format_exc()}")
-                    error_msg = str(exc) if not error_msg else f"{error_msg}; {exc}"
-                finally:
-                    if on_response is not None:
-                        try:
-                            page.remove_listener("response", on_response)
-                        except Exception:
-                            pass
-
-                    if not page.is_closed():
-                        try:
-                            latest = await page.context.cookies()
-                            if latest:
-                                final_cookies = latest
-                        except Exception as exc:
-                            if not error_msg:
-                                error_msg = f"Failed final cookie read: {exc}"
-
-                        page_url = page.url
-                        try:
-                            page_title = await page.title()
-                        except Exception as exc:
-                            logger.debug(f"Failed to get title: {exc}")
-                    elif not error_msg:
-                        error_msg = "Page or browser closed unexpectedly before completion"
-
-        except Exception as exc:
-            if DIAGNOSTIC_MODE: logger.error(f"Fatal Exception:\n{traceback.format_exc()}")
-            if not error_msg:
-                error_msg = str(exc)
-
-        recaptcha_token = recaptcha_holder["token"] if ENABLE_RECAPTCHA_V3 else None
-        turnstile_token = token if ENABLE_CF_TURNSTILE else None
-
-        return GateResult(
-            cleared=cleared,
-            cookie=cookie,
-            token=turnstile_token,
-            recaptcha_v3_token=recaptcha_token,
-            user_agent=browser_ua,
-            cookies=final_cookies,
-            challenge_type=kind,
-            error=error_msg,
-            page_url=page_url,
-            page_title=page_title,
-        )
-
-
-async def run_once(
-    url: str = TARGET_URL,
-    proxy: Optional[str] = PROXY,
-    headless: bool = HEADLESS,
-) -> GateResult:
-    global cookies, cf_turnstile_token, recaptcha_v3_token, browser_user_agent, cf_clearance
-
-    gate = CloudflareGate(target_url=url, proxy=proxy, headless=headless)
-    res = await gate.solve()
-
-    cookies = {ck["name"]: ck["value"] for ck in res.cookies if ck.get("name")}
-    cf_turnstile_token = res.token
-    recaptcha_v3_token = res.recaptcha_v3_token
-    browser_user_agent = res.user_agent
-    cf_clearance = cookies.get("cf_clearance") or res.cookie
-
-    return res
-
+    logger.info("انتهت العمليات. المتصفح مفتوح الآن. (أغلق نافذة المتصفح يدوياً للخروج)")
+    
+    # 6. إبقاء المتصفح مفتوحاً حتى يغلقه المستخدم يدوياً
+    try:
+        while not page.is_closed():
+            await asyncio.sleep(1)
+    except Exception:
+        pass
+    
+    elapsed_total = round(time.time() - start_time, 2)
+    logger.info(f"تم إغلاق المتصفح يدوياً. إجمالي وقت الجلسة: {elapsed_total} ثانية. إنهاء البرنامج.")
+    
+    # تنظيف آمن
+    try:
+        await browser.close()
+        await camoufox.stop()
+    except:
+        pass
 
 if __name__ == "__main__":
-    if DIAGNOSTIC_MODE:
-        logger.info("!!! DIAGNOSTIC MODE IS ACTIVE !!!")
-
-    start = time.time()
-    result = asyncio.run(run_once())
-    elapsed = time.time() - start
-
-    print("\n" + "=" * 40)
-    print("BROWSER EXTRACTION SUMMARY")
-    print("=" * 40)
-    print("Cleared:", result.cleared)
-    print("Challenge type:", result.challenge_type)
-    print("Cookie count:", len(cookies))
-    print("cf_clearance present:", "YES" if cf_clearance else "NO")
-    if result.error:
-        print("Extraction error:", result.error)
-    print(f"Extraction time: {elapsed:.2f}s")
-    print("=" * 40)
+    asyncio.run(main())
