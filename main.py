@@ -4,6 +4,7 @@ import time
 import logging
 import os
 import traceback
+import random
 from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlparse
@@ -144,6 +145,10 @@ class CloudflareGate:
         cookie_error = None
         iteration = 0
         previous_cookie_names = set()
+        
+        # متغيرات لمحاكاة السلوك البشري
+        last_click_time = 0
+        click_cooldown = 5.0  # لا تنقر أكثر من مرة كل 5 ثوانٍ
 
         if DIAGNOSTIC_MODE:
             logger.info("Entering Turnstile wait loop...")
@@ -196,42 +201,43 @@ class CloudflareGate:
                 
                 return (token if token else "__CLEARED_WITHOUT_TOKEN__"), last_cookies, cookie_error
 
-            # --- [SURGICAL IMPROVEMENT] Frame Detection & Locator Click ---
-            clicked = False
+            # --- [SURGICAL IMPROVEMENT] Human-like Mouse Interaction ---
             
-            # 1. البحث عن إطار التحدي
-            turnstile_frame = None
-            for frame in page.frames:
-                if "challenges.cloudflare.com" in frame.url or "challenge-platform" in frame.url:
-                    turnstile_frame = frame
-                    break
-
-            # 2. محاولة النقر باستخدام Locator (يتجاوز مشاكل الإحداثيات)
-            if turnstile_frame:
+            current_time = loop.time()
+            if current_time - last_click_time > click_cooldown:
+                clicked = False
                 try:
-                    # النقر على جسم الإطار الداخلي (Body) حيث يوجد مربع التحقق
-                    body_locator = turnstile_frame.locator("body")
-                    if await body_locator.count() > 0:
-                        await body_locator.click(timeout=2000)
-                        clicked = True
-                        if DIAGNOSTIC_MODE:
-                            logger.info(f"[Loop #{iteration}] Clicked Turnstile frame body via Locator.")
+                    # البحث عن إطار Turnstile المرئي
+                    iframes = await page.locator(self.TURNSTILE_IFRAME).all()
+                    for iframe in iframes:
+                        box = await iframe.bounding_box()
+                        if box and box["width"] > 0 and box["height"] > 0:
+                            # إحداثيات المربع: يسار الإطار + 30 بكسل، ومنتصف الارتفاع
+                            target_x = box["x"] + 30
+                            target_y = box["y"] + (box["height"] / 2)
+                            
+                            # محاكاة حركة الماوس البشرية (من نقطة عشوائية إلى الهدف)
+                            start_x = target_x - random.randint(50, 100)
+                            start_y = target_y - random.randint(50, 100)
+                            
+                            await page.mouse.move(start_x, start_y)
+                            await asyncio.sleep(random.uniform(0.2, 0.4))
+                            
+                            # التحرك نحو الهدف بخطوات (steps) لمحاكاة الاستمرارية
+                            await page.mouse.move(target_x, target_y, steps=random.randint(15, 25))
+                            await asyncio.sleep(random.uniform(0.3, 0.7))
+                            
+                            # النقر
+                            await page.mouse.click(target_x, target_y)
+                            clicked = True
+                            last_click_time = current_time
+                            
+                            if DIAGNOSTIC_MODE:
+                                logger.info(f"[Loop #{iteration}] Human-like click at ({target_x:.1f}, {target_y:.1f})")
+                            break # تم النقر، اخرج من حلقة الإطارات
                 except Exception as exc:
                     if DIAGNOSTIC_MODE and iteration % 5 == 0:
-                        logger.debug(f"Locator body click failed: {exc}")
-
-            # 3. خطة بديلة: النقر على الإطار نفسه من الصفحة الأم
-            if not clicked:
-                try:
-                    iframe_locator = page.locator(self.TURNSTILE_IFRAME).first
-                    if await iframe_locator.count() > 0 and await iframe_locator.is_visible():
-                        # النقر على الجانب الأيسر من الإطار حيث يقع المربع
-                        await iframe_locator.click(position={"x": 30, "y": 30}, timeout=2000)
-                        if DIAGNOSTIC_MODE:
-                            logger.info(f"[Loop #{iteration}] Clicked Turnstile iframe via fallback Locator.")
-                except Exception as exc:
-                    if DIAGNOSTIC_MODE and iteration % 5 == 0:
-                        logger.debug(f"Fallback iframe click failed: {exc}")
+                        logger.debug(f"Human-like click failed: {exc}")
 
             await asyncio.sleep(self.poll_interval)
 
