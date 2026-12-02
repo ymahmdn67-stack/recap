@@ -173,25 +173,14 @@ class CloudflareGate:
                 has_markers = any(marker.lower() in html.lower() for marker in self.CHALLENGE_MARKERS)
                 has_cf_chl = "_cf_chl_opt" in html
                 
-                iframe_visible = False
-                try:
-                    frames = await page.query_selector_all(self.TURNSTILE_IFRAME)
-                    for frame in frames:
-                        box = await frame.bounding_box()
-                        if box and box["width"] > 0 and box["height"] > 0:
-                            iframe_visible = True
-                            break
-                except Exception:
-                    pass
-
+                # التحقق من وجود كوكي cf_clearance (الدليل القاطع على النجاح)
                 has_cf_clearance_cookie = any(ck.get("name") == "cf_clearance" for ck in last_cookies)
 
                 if DIAGNOSTIC_MODE and iteration % 5 == 0:
-                    logger.debug(f"[Loop #{iteration}] Title='{title}', IframeVisible={iframe_visible}, _cf_chl_opt={has_cf_chl}, cf_clearance={has_cf_clearance_cookie}")
+                    logger.debug(f"[Loop #{iteration}] Title='{title}', _cf_chl_opt={has_cf_chl}, cf_clearance={has_cf_clearance_cookie}")
 
-                # الاعتماد على كوكي cf_clearance أو اختفاء التحدي تماماً
                 if has_cf_clearance_cookie or (title and "Just a moment" not in title 
-                    and not has_markers and not has_cf_chl and not iframe_visible):
+                    and not has_markers and not has_cf_chl):
                     is_cleared = True
             except Exception as exc:
                 if DIAGNOSTIC_MODE: logger.error(f"Exception in state check: {exc}")
@@ -209,55 +198,60 @@ class CloudflareGate:
                 
                 return (token if token else "__CLEARED_WITHOUT_TOKEN__"), last_cookies, cookie_error
 
-            # --- التعديل الجراحي: استخدام frame_locator لتجاوز قيود CORS والنقر البشري ---
+            # --- التعديل الجراحي: النقر المباشر داخل الإطارات المتقاطعة (Cross-Origin) ---
             clicked = False
             try:
-                # 1. استخدام frame_locator للوصول الآمن للإطار المتقاطع
-                turnstile_frame = page.frame_locator(self.TURNSTILE_IFRAME)
-                checkbox = turnstile_frame.locator("input[type='checkbox']")
-                
-                if await checkbox.count() > 0 and await checkbox.is_visible():
-                    box = await checkbox.bounding_box()
-                    if box:
-                        # محاكاة حركة الماوس البشرية
-                        tx = box["x"] + box["width"] / 2
-                        ty = box["y"] + box["height"] / 2
-                        
-                        await page.mouse.move(tx - 100, ty - 100)
-                        await asyncio.sleep(0.2)
-                        await page.mouse.move(tx - 20, ty - 20)
-                        await asyncio.sleep(0.1)
-                        await page.mouse.move(tx, ty)
-                        await asyncio.sleep(0.2)
-                        
-                        await checkbox.click(force=True)
-                        clicked = True
-                        if DIAGNOSTIC_MODE and iteration % 5 == 0:
-                            logger.debug("[Loop] Clicked checkbox via frame_locator.")
+                # المرور على جميع الإطارات في الصفحة (بما فيها إطارات Cloudflare)
+                for frame in page.frames:
+                    if "challenges.cloudflare.com" in frame.url or "challenge-platform" in frame.url:
+                        try:
+                            # البحث عن مربع الاختيار داخل هذا الإطار المحدد
+                            checkbox = frame.locator("input[type='checkbox']")
+                            
+                            # إذا وجدنا المربع، نحاول النقر عليه
+                            if await checkbox.count() > 0:
+                                # محاولة النقر العادي
+                                try:
+                                    await checkbox.click(timeout=2000)
+                                    clicked = True
+                                    if DIAGNOSTIC_MODE:
+                                        logger.info(f"[Loop #{iteration}] Clicked checkbox via frame iteration.")
+                                    break
+                                except Exception:
+                                    # إذا فشل النقر العادي (بسبب التداخل)، نجرب النقر القسري
+                                    try:
+                                        await checkbox.click(force=True, timeout=2000)
+                                        clicked = True
+                                        if DIAGNOSTIC_MODE:
+                                            logger.info(f"[Loop #{iteration}] Clicked checkbox via frame iteration (Force).")
+                                        break
+                                    except Exception as e:
+                                        if DIAGNOSTIC_MODE and iteration % 5 == 0:
+                                            logger.debug(f"Force click failed inside frame: {e}")
+                        except Exception:
+                            pass # تجاهل أخطاء الإطارات الفردية
             except Exception as exc:
                 if DIAGNOSTIC_MODE and iteration % 5 == 0:
-                    logger.debug(f"Frame locator click failed: {exc}")
+                    logger.debug(f"Error iterating frames: {exc}")
 
-            # 2. خطة بديلة: النقر بالإحداثيات على الإطار المرئي (بدون استخدام .first)
+            # خطة بديلة: إذا فشل النقر عبر الإطارات، نجرب النقر العشوائي في المنطقة المركزية للشاشة
             if not clicked:
                 try:
-                    frames = await page.query_selector_all(self.TURNSTILE_IFRAME)
-                    for frame in frames:
-                        box = await frame.bounding_box()
-                        if box and box["width"] > 0 and box["height"] > 0:
-                            tx = box["x"] + 30
-                            ty = box["y"] + (box["height"] / 2)
-                            
-                            await page.mouse.move(tx - 50, ty - 50)
-                            await asyncio.sleep(0.3)
-                            await page.mouse.move(tx, ty)
-                            await asyncio.sleep(0.2)
-                            await page.mouse.click(tx, ty)
-                            clicked = True
-                            break # وجدنا الإطار المرئي ونقرنا عليه
-                except Exception as exc:
-                    if DIAGNOSTIC_MODE and iteration % 5 == 0:
-                        logger.debug(f"Bounding box click failed: {exc}")
+                    viewport = page.viewport_size
+                    if viewport:
+                        # النقر في المنتصف تقريباً حيث يظهر المربع عادة
+                        cx = viewport['width'] / 2
+                        cy = viewport['height'] / 2
+                        
+                        await page.mouse.move(cx - 50, cy - 50)
+                        await asyncio.sleep(0.2)
+                        await page.mouse.move(cx, cy)
+                        await asyncio.sleep(0.2)
+                        await page.mouse.click(cx, cy)
+                        if DIAGNOSTIC_MODE and iteration % 5 == 0:
+                            logger.debug(f"[Loop #{iteration}] Fallback: clicked center viewport.")
+                except Exception:
+                    pass
 
             await asyncio.sleep(self.poll_interval)
 
