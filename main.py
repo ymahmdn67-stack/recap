@@ -9,7 +9,7 @@ from loguru import logger
 DIAGNOSTIC_MODE = True
 DIAGNOSTICS_DIR = "diagnostics"
 
-# إعدادات التشغيل (تم تحديث الرابط والـ Sitekey)
+# إعدادات التشغيل
 URL = "https://pureprescriptions.com/checkout/"
 SITEKEY = "0x4AAAAAAFcVrKHAij8dSduf"
 
@@ -47,9 +47,9 @@ async def main():
     if DIAGNOSTIC_MODE:
         os.makedirs(DIAGNOSTICS_DIR, exist_ok=True)
 
-    # 1. تشغيل Camoufox مرة واحدة
+    # 1. تشغيل Camoufox مرة واحدة (تم التعديل إلى headless=True للبيئات السحابية)
     camoufox = AsyncCamoufox(
-        headless=False, # يجب أن يكون False ليتيح للمستخدم الإغلاق اليدوي
+        headless=True, 
         exclude_addons=[DefaultAddons.UBO],
         args=["--no-sandbox", "--disable-dev-shm-usage"]
     )
@@ -134,24 +134,29 @@ async def main():
             except:
                 pass
 
-    logger.info("انتهت العمليات. المتصفح مفتوح الآن. (أغلق نافذة المتصفح يدوياً للخروج)")
+    logger.info("انتهت العمليات. المتصفح مفتوح الآن (في الخلفية). اضغط Ctrl+C لإغلاقه.")
     
-    # 6. إبقاء المتصفح مفتوحاً حتى يغلقه المستخدم يدوياً
+    # 6. إبقاء المتصفح مفتوحاً حتى يغلقه المستخدم يدوياً (عبر Ctrl+C)
     try:
         while not page.is_closed():
             await asyncio.sleep(1)
-    except Exception:
+    except asyncio.CancelledError:
         pass
-    
-    elapsed_total = round(time.time() - start_time, 2)
-    logger.info(f"تم إغلاق المتصفح يدوياً. إجمالي وقت الجلسة: {elapsed_total} ثانية. إنهاء البرنامج.")
-    
-    # تنظيف آمن
-    try:
-        await browser.close()
-        await camoufox.stop()
-    except:
-        pass
+    except KeyboardInterrupt:
+        logger.info("تم استلام إشارة إغلاق يدوي (Ctrl+C).")
+    finally:
+        elapsed_total = round(time.time() - start_time, 2)
+        logger.info(f"إجمالي وقت الجلسة: {elapsed_total} ثانية. إنهاء البرنامج.")
+        
+        # تنظيف آمن
+        try:
+            await browser.close()
+            await camoufox.stop()
+        except:
+            pass
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
